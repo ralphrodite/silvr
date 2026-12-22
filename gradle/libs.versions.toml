@@ -1,6 +1,6 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 composeBom = "2026.09.00"
 # Above the BOM's 1.4.0: 1.5.0 is the first stable release with the Expressive components (button
 # groups, MaterialShapes, wavy progress, floating toolbar). It needs Compose UI 1.12 and compileSdk
