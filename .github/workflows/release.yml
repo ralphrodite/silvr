@@ -41,12 +41,21 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android SDK 37.0 & NDK
+      - name: Install Android SDK 37.0 & verify NDK
         run: |
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-37.0" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          "$SDKMANAGER" "platforms;android-37.0"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR/toolchains/llvm" ]]; then
+            NDK_DIR="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR/toolchains/llvm" ]]; then
+            "$SDKMANAGER" "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Rust (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
 - Initial public GPL-3.0 open-source repository release.
 - Direct Camera2 still capture: single RAW, JPEG, RAW HDR burst (`0 / 0 / -2 EV` daylight;
