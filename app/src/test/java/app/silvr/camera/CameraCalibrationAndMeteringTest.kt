@@ -99,6 +99,26 @@ class CameraCalibrationAndMeteringTest {
         val (fu, fv) = CameraController.mapViewfinderToSensor(0.2f, 0.3f, aspectPortrait = 3f / 4f, front = true)
         assertEquals(0.7f, fu, 1e-5f)
         assertEquals(0.8f, fv, 1e-5f)
+
+        // Non-standard back sensor orientation (270 deg, e.g. upside-down mounted sensor): (1 - uy, ux).
+        val (u270, v270) = CameraController.mapViewfinderToSensor(0.2f, 0.3f, aspectPortrait = 3f / 4f, front = false, sensorOrientation = 270)
+        assertEquals(0.7f, u270, 1e-5f)
+        assertEquals(0.2f, v270, 1e-5f)
+
+        // Landscape-mounted 0 deg back sensor: identity (ux, uy).
+        val (u0deg, v0deg) = CameraController.mapViewfinderToSensor(0.2f, 0.3f, aspectPortrait = 3f / 4f, front = false, sensorOrientation = 0)
+        assertEquals(0.2f, u0deg, 1e-5f)
+        assertEquals(0.3f, v0deg, 1e-5f)
+
+        // 180 deg back sensor: (1 - ux, 1 - uy).
+        val (u180, v180) = CameraController.mapViewfinderToSensor(0.2f, 0.3f, aspectPortrait = 3f / 4f, front = false, sensorOrientation = 180)
+        assertEquals(0.8f, u180, 1e-5f)
+        assertEquals(0.7f, v180, 1e-5f)
+
+        // 90 deg front sensor (horizontal mirror + 90 deg): (uy, ux).
+        val (f90u, f90v) = CameraController.mapViewfinderToSensor(0.2f, 0.3f, aspectPortrait = 3f / 4f, front = true, sensorOrientation = 90)
+        assertEquals(0.3f, f90u, 1e-5f)
+        assertEquals(0.2f, f90v, 1e-5f)
     }
 
     @Test
@@ -138,6 +158,36 @@ class CameraCalibrationAndMeteringTest {
         assertEquals(3200, dimIso)
         val (_, brightIso) = CameraController.bracketExposure(t0 = 100_000L, iso0 = 150, ev = -2, minIso = 100, maxHdrIso = 3200)
         assertEquals(100, brightIso)
+    }
+
+    @Test
+    fun bracketExposureHonorsSensorExposureTimeRange() {
+        // Sensor with a higher exposure floor (200 us) than MIN_EXPOSURE_NS (60 us):
+        // -2 EV from 400 us clamps shutter at 200 us and halves ISO to keep the exposure target.
+        val (fastTime, fastIso) = CameraController.bracketExposure(
+            t0 = 400_000L,
+            iso0 = 400,
+            ev = -2,
+            minIso = 50,
+            maxHdrIso = 3200,
+            minExposureNs = 200_000L,
+            maxExposureNs = 50_000_000L,
+        )
+        assertEquals(200_000L, fastTime)
+        assertEquals(200, fastIso)
+
+        // Sensor capped at 50 ms max exposure: +2 EV from 30 ms caps shutter at 50 ms and raises ISO.
+        val (slowTime, slowIso) = CameraController.bracketExposure(
+            t0 = 30_000_000L,
+            iso0 = 200,
+            ev = 2,
+            minIso = 50,
+            maxHdrIso = 3200,
+            minExposureNs = 200_000L,
+            maxExposureNs = 50_000_000L,
+        )
+        assertEquals(50_000_000L, slowTime)
+        assertEquals(480, slowIso)
     }
 
     @Test
