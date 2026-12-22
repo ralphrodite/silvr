@@ -7,7 +7,7 @@ composeBom = "2026.09.00"
 # 37.0, which BOM 2026.09.00 already meets; BOM 2026.11.01 would also need compileSdk 37.1.
 material3 = "1.5.0"
 activityCompose = "1.13.0"
-coreKtx = "1.19.1"
+coreKtx = "1.20.0"
 lifecycle = "2.11.0"
 exifinterface = "1.4.2"
 media3 = "1.11.1"
