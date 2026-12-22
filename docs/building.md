@@ -70,9 +70,12 @@ Switch back to the default `android` profile before building a release APK.
 
 ### Rust Engine Host Tests
 
-On Linux and macOS:
+On Linux (Debian/Ubuntu hosts need `libopenblas-dev` for `openblas-src`) and macOS:
 
 ```bash
+# Ubuntu / Debian (one-time prerequisite for host tests)
+sudo apt-get install -y libopenblas-dev
+
 cargo test --manifest-path third_party/negs/Cargo.toml -p spektrafilm-io -p spektrafilm-native
 ```
 
