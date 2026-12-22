@@ -8,25 +8,70 @@ import java.nio.ByteOrder
  * 10-bit packing. Pure functions on arrays, so they're unit tested off the phone.
  */
 internal object RawBin {
+    /** Binned output width for a RAW frame of [rawWidth] pixels: trims at most 6 edge columns so output is a multiple of 4 (10-bit groups) while preserving 2×2 CFA phase. */
+    fun binnedWidth(rawWidth: Int): Int = (rawWidth and 7.inv()) / 2
+
+    /** Binned output height for a RAW frame of [rawHeight] pixels: trims at most 2 edge rows so output is even (2×2 CFA). */
+    fun binnedHeight(rawHeight: Int): Int = (rawHeight and 3.inv()) / 2
+
+    /** Right-shift needed to bring a sensor's [whiteLevel] into 10-bit range (0..1023): 0 for 10-bit, 2 for 12-bit, 4 for 14-bit, 6 for 16-bit. */
+    fun shiftTo10Bit(whiteLevel: Int): Int {
+        var w = whiteLevel.coerceAtLeast(1)
+        var shift = 0
+        while (w > 1023) {
+            w = w ushr 1
+            shift++
+        }
+        return shift
+    }
+
+    /** Scales a sensor level (black or white) by [shift] with the same rounding as [binRows], clamped to 0..1023. */
+    fun scaleTo10Bit(value: Int, shift: Int): Int =
+        if (shift <= 0) value.coerceIn(0, 1023)
+        else ((value + (1 shl (shift - 1))) ushr shift).coerceIn(0, 1023)
+
     /**
      * Bins input Bayer rows 4i..4i+3 ([r0]..[r3], [width] long, a multiple of 4) into output rows
      * 2i and 2i+1 ([out0], [out1], width / 2 long). Each output pixel is the rounded mean of the
-     * four same-colour pixels of its 4×4 block, so the output keeps the input's CFA pattern.
+     * four same-colour pixels of its 4×4 block, optionally shifted right by [shift] bits for >10-bit
+     * sensors (rounding after the 4-pixel sum), so the output keeps the input's CFA pattern.
      */
-    fun binRows(r0: ShortArray, r1: ShortArray, r2: ShortArray, r3: ShortArray, width: Int, out0: ShortArray, out1: ShortArray) {
-        binPair(r0, r2, width, out0)
-        binPair(r1, r3, width, out1)
+    fun binRows(
+        r0: ShortArray,
+        r1: ShortArray,
+        r2: ShortArray,
+        r3: ShortArray,
+        width: Int,
+        out0: ShortArray,
+        out1: ShortArray,
+        shift: Int = 0,
+    ) {
+        binPair(r0, r2, width, out0, shift)
+        binPair(r1, r3, width, out1, shift)
     }
 
     /** One output row from the two same-phase input rows [a] and [b] two rows apart. */
-    private fun binPair(a: ShortArray, b: ShortArray, width: Int, out: ShortArray) {
+    private fun binPair(a: ShortArray, b: ShortArray, width: Int, out: ShortArray, shift: Int) {
         var c = 0
         var o = 0
-        while (c < width) {
-            out[o] = ((u(a[c]) + u(a[c + 2]) + u(b[c]) + u(b[c + 2]) + 2) shr 2).toShort()
-            out[o + 1] = ((u(a[c + 1]) + u(a[c + 3]) + u(b[c + 1]) + u(b[c + 3]) + 2) shr 2).toShort()
-            c += 4
-            o += 2
+        if (shift <= 0) {
+            while (c < width) {
+                out[o] = ((u(a[c]) + u(a[c + 2]) + u(b[c]) + u(b[c + 2]) + 2) shr 2).toShort()
+                out[o + 1] = ((u(a[c + 1]) + u(a[c + 3]) + u(b[c + 1]) + u(b[c + 3]) + 2) shr 2).toShort()
+                c += 4
+                o += 2
+            }
+        } else {
+            val totalShift = 2 + shift
+            val half = 1 shl (totalShift - 1)
+            while (c < width) {
+                val v0 = ((u(a[c]) + u(a[c + 2]) + u(b[c]) + u(b[c + 2]) + half) ushr totalShift).coerceAtMost(1023)
+                val v1 = ((u(a[c + 1]) + u(a[c + 3]) + u(b[c + 1]) + u(b[c + 3]) + half) ushr totalShift).coerceAtMost(1023)
+                out[o] = v0.toShort()
+                out[o + 1] = v1.toShort()
+                c += 4
+                o += 2
+            }
         }
     }
 
@@ -36,17 +81,17 @@ internal object RawBin {
     fun packedBytes(count: Int): Int = count / 4 * 5
 
     /**
-     * Packs [count] samples (a multiple of 4, each 0–1023) from [src] into [dst] at [offset],
+     * Packs [count] samples (a multiple of 4, each clamped to 0–1023) from [src] into [dst] at [offset],
      * four to five bytes, little-endian bit order: sample k occupies bits 10k..10k+9.
      */
     fun pack10(src: ShortArray, count: Int, dst: ByteArray, offset: Int) {
         var s = 0
         var d = offset
         while (s < count) {
-            val p0 = src[s].toInt() and 0x3FF
-            val p1 = src[s + 1].toInt() and 0x3FF
-            val p2 = src[s + 2].toInt() and 0x3FF
-            val p3 = src[s + 3].toInt() and 0x3FF
+            val p0 = (src[s].toInt() and 0xFFFF).coerceAtMost(0x3FF)
+            val p1 = (src[s + 1].toInt() and 0xFFFF).coerceAtMost(0x3FF)
+            val p2 = (src[s + 2].toInt() and 0xFFFF).coerceAtMost(0x3FF)
+            val p3 = (src[s + 3].toInt() and 0xFFFF).coerceAtMost(0x3FF)
             dst[d] = p0.toByte()
             dst[d + 1] = ((p0 ushr 8) or (p1 shl 2)).toByte()
             dst[d + 2] = ((p1 ushr 6) or (p2 shl 4)).toByte()

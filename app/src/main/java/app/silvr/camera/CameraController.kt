@@ -1223,17 +1223,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     return@withLock
                 }
                 val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-                if (white > 1023) {
-                    Log.w(TAG, "raw test: white level $white needs more than 10 bits; not recording")
-                    endVideoTestLocked(rebind = true)
-                    return@withLock
+                val bitShift = RawBin.shiftTo10Bit(white)
+                if (bitShift > 0) {
+                    Log.i(TAG, "raw test: scaling white level $white (>>$bitShift) into 10-bit clip")
                 }
                 val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
                 val black = IntArray(4) { i -> pattern?.getOffsetForIndex(i % 2, i / 2) ?: 64 }
                 val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
                 val dir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "raw-test").apply { mkdirs() }
-                val needed = RawBin.packedBytes(reader.width / 2 * (reader.height / 2)).toLong() * fps * seconds
+                val binnedW = RawBin.binnedWidth(reader.width)
+                val binnedH = RawBin.binnedHeight(reader.height)
+                val needed = RawBin.packedBytes(binnedW * binnedH).toLong() * fps * seconds
                 val free = StorageMonitor.availableBytes(dir)
                 if (free < 2 * needed) {
                     Log.w(TAG, "raw test: ${free / 1_000_000} MB free, needs twice ${needed / 1_000_000} MB; not recording")
@@ -1419,14 +1420,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
                         return@withLock
                     }
                     val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-                    if (white > 1023) {
-                        Log.w(TAG, "video capture: white level $white needs more than 10 bits")
+                    val bitShift = RawBin.shiftTo10Bit(white)
+                    if (bitShift > 0) {
+                        Log.i(TAG, "video capture: scaling sensor white level $white (>>$bitShift) into 10-bit clip")
+                    }
+                    val binnedW = RawBin.binnedWidth(reader.width)
+                    val binnedH = RawBin.binnedHeight(reader.height)
+                    if (binnedW < 4 || binnedH < 2) {
+                        Log.w(TAG, "video capture: RAW size ${reader.width}x${reader.height} is too small to bin")
                         restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
-                    val binnedW = reader.width / 2
-                    val binnedH = reader.height / 2
                     val snapRotation = targetRotation
                     val recordedDeviceRotation = fromSurfaceRotation(snapRotation)
                     val rawOrient = exifOrientationFor(captureOrientationDegrees(snapRotation))
@@ -1439,74 +1444,108 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     val orientedH = if (rotated90) binnedW else binnedH
                     val (outW, outH) = aspect.outputSize(orientedW, orientedH)
                     val bitrateBps = VideoStocks.bitrateFor(outW, outH, fps)
-                    val avail = StorageMonitor.availableBytes(shot.dir)
-                    val pendingBytes = runCatching { pendingClipBytes() }.getOrDefault(0L)
-                    if (StorageMonitor.shouldAutoStop(avail, 0L, bitrateBps, recordAudio, pendingBytes)) {
-                        Log.w(TAG, "video capture: free space ${avail / 1_000_000} MB is at or below reserve")
-                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
-                        _videoRecording.value = VideoRecordingState.Idle
-                        return@withLock
-                    }
-
                     val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
                     val black = IntArray(4) { i -> pattern?.getOffsetForIndex(i % 2, i / 2) ?: 64 }
                     val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
                     val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
                     val timebase = AudioSync.timebaseForCameraTimestampSource(tsSource)
-
-                    val audioRecorder = if (recordAudio) {
-                        AudioClipRecorder(context, File(shot.dir, "audio.pcm"), timebase).takeIf { it.start() }
-                    } else {
-                        null
-                    }
-                    val hasAudio = audioRecorder != null
+                    val clipColourData = clipColour(chars, orientationOverride = effectiveOrient)
                     val rawFile = File(shot.dir, "raw.slvraw")
-                    val recorder = runCatching {
-                        RawRecorder(
-                            context = context,
-                            file = rawFile,
-                            width = reader.width,
-                            height = reader.height,
-                            fps = fps,
-                            cfa = cfa,
-                            black = black,
-                            white = white,
-                            isoCeiling = advertisedMaxIso,
-                            colour = clipColour(chars, orientationOverride = effectiveOrient),
-                            label = shot.id,
-                            mp4BitrateBps = bitrateBps,
-                            includeAudio = hasAudio,
-                            pendingMp4Bytes = pendingClipBytes,
-                            onProgress = { p ->
-                                if (activeVideoRecording?.shot?.id == shot.id) {
-                                    _videoRecording.value = VideoRecordingState.Recording(
-                                        shotId = shot.id,
-                                        elapsedMs = p.elapsedMs,
-                                        framesWritten = p.framesWritten,
-                                        bytesWritten = p.bytesWritten,
-                                        remainingSeconds = p.remainingSeconds,
-                                        lowStorage = p.lowStorage,
-                                        criticalStorage = p.criticalStorage,
-                                        hasAudio = hasAudio,
-                                        fps = fps,
-                                        deviceRotationDegrees = recordedDeviceRotation,
-                                    )
-                                }
-                            },
-                            onLowStorageStop = { stopVideoRecording("storage reserve reached") },
-                        )
-                    }.onFailure {
-                        Log.w(TAG, "video capture: RawRecorder setup failed", it)
-                        runCatching { audioRecorder?.stop() }
-                    }.getOrNull()
+                    val audioFile = File(shot.dir, "audio.pcm")
+
+                    class SetupResult(
+                        val avail: Long,
+                        val pendingBytes: Long,
+                        val recorder: RawRecorder?,
+                        val audioRecorder: AudioClipRecorder?,
+                        val lowSpace: Boolean,
+                    )
+
+                    val setup = withContext(Dispatchers.IO) {
+                        val avail = StorageMonitor.availableBytes(shot.dir)
+                        val pendingBytes = runCatching { pendingClipBytes() }.getOrDefault(0L)
+                        if (StorageMonitor.shouldAutoStop(avail, 0L, bitrateBps, recordAudio, pendingBytes)) {
+                            return@withContext SetupResult(avail, pendingBytes, null, null, lowSpace = true)
+                        }
+                        val audioRecorder = if (recordAudio) {
+                            AudioClipRecorder(context, audioFile, timebase).takeIf { it.start() }
+                        } else {
+                            null
+                        }
+                        val hasAudio = audioRecorder != null
+                        val recorder = runCatching {
+                            RawRecorder(
+                                context = context,
+                                file = rawFile,
+                                width = reader.width,
+                                height = reader.height,
+                                fps = fps,
+                                cfa = cfa,
+                                black = black,
+                                white = white,
+                                isoCeiling = advertisedMaxIso,
+                                colour = clipColourData,
+                                label = shot.id,
+                                mp4BitrateBps = bitrateBps,
+                                includeAudio = hasAudio,
+                                pendingMp4Bytes = pendingClipBytes,
+                                onProgress = { p ->
+                                    _videoRecording.update { cur ->
+                                        if (cur is VideoRecordingState.Recording && cur.shotId == shot.id) {
+                                            cur.copy(
+                                                elapsedMs = p.elapsedMs,
+                                                framesWritten = p.framesWritten,
+                                                bytesWritten = p.bytesWritten,
+                                                remainingSeconds = p.remainingSeconds,
+                                                lowStorage = p.lowStorage,
+                                                criticalStorage = p.criticalStorage,
+                                            )
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                },
+                                onLowStorageStop = { stopVideoRecording("storage reserve reached") },
+                            )
+                        }.onFailure {
+                            Log.w(TAG, "video capture: RawRecorder setup failed", it)
+                            runCatching { audioRecorder?.stop() }
+                            runCatching { audioFile.delete() }
+                        }.getOrNull()
+                        SetupResult(avail, pendingBytes, recorder, if (recorder != null) audioRecorder else null, lowSpace = false)
+                    }
+
+                    if (setup.lowSpace) {
+                        Log.w(TAG, "video capture: free space ${setup.avail / 1_000_000} MB is at or below reserve")
+                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
+                        _videoRecording.value = VideoRecordingState.Idle
+                        return@withLock
+                    }
+                    val recorder = setup.recorder
+                    val audioRecorder = setup.audioRecorder
                     if (recorder == null) {
                         restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
+                    if (stopRequests.value != stopsAtCall || captureSession == null || cameraDevice == null || rawReader !== reader) {
+                        Log.i(TAG, "video capture: aborted during setup (stopped=${stopRequests.value != stopsAtCall}, cameraLost=${captureSession == null || cameraDevice == null})")
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { audioRecorder?.stop() }
+                            runCatching { recorder.finishWithResult() }
+                            runCatching { rawFile.delete() }
+                            runCatching { audioFile.delete() }
+                        }
+                        if (stopRequests.value != stopsAtCall) {
+                            restore?.let { restoreStillsCamera(it, stopRebinds) }
+                        }
+                        _videoRecording.value = VideoRecordingState.Idle
+                        return@withLock
+                    }
 
+                    val hasAudio = audioRecorder != null
                     val rawRate = StorageMonitor.bytesPerSecond(binnedW, binnedH, fps, hasAudio)
-                    val initialRem = StorageMonitor.remainingSeconds(avail, rawRate, 0L, bitrateBps, hasAudio, pendingBytes)
+                    val initialRem = StorageMonitor.remainingSeconds(setup.avail, rawRate, 0L, bitrateBps, hasAudio, setup.pendingBytes)
                     val session = ActiveVideoSession(
                         shot = shot,
                         fps = fps,

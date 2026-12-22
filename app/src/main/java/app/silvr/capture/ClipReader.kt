@@ -30,30 +30,36 @@ internal class ClipReader(file: File) : Closeable {
     )
 
     init {
-        val head = ByteArray(RawClip.HEADER_BYTES)
-        raf.readFully(head)
-        val magic = String(head, 0, 8, Charsets.US_ASCII)
-        require(magic == RawClip.MAGIC) { "${file.name}: $magic, not a version 3 clip (${RawClip.MAGIC})" }
-        header = RawClip.readHeader(head)
-        val size = raf.length()
-        val record = ByteArray(RawClip.FRAME_HEADER_BYTES)
-        val list = ArrayList<Frame>()
-        var at = RawClip.HEADER_BYTES.toLong()
-        while (at + RawClip.FRAME_HEADER_BYTES <= size) {
-            raf.seek(at)
-            raf.readFully(record)
-            val b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN)
-            val timestamp = b.long
-            val index = b.int
-            val length = b.int
-            val metaLength = b.int
-            val metaOffset = at + RawClip.FRAME_HEADER_BYTES
-            val offset = metaOffset + metaLength
-            if (length < 0 || metaLength < 0 || offset + length > size) break
-            list += Frame(timestamp, index, metaOffset, metaLength, offset, length)
-            at = offset + length
+        try {
+            val head = ByteArray(RawClip.HEADER_BYTES)
+            raf.readFully(head)
+            val magic = String(head, 0, 8, Charsets.US_ASCII)
+            require(magic == RawClip.MAGIC) { "${file.name}: $magic, not a version 3 clip (${RawClip.MAGIC})" }
+            header = RawClip.readHeader(head)
+            val size = raf.length()
+            val record = ByteArray(RawClip.FRAME_HEADER_BYTES)
+            val list = ArrayList<Frame>()
+            var at = RawClip.HEADER_BYTES.toLong()
+            while (at + RawClip.FRAME_HEADER_BYTES <= size) {
+                raf.seek(at)
+                raf.readFully(record)
+                val b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN)
+                val timestamp = b.long
+                val index = b.int
+                val length = b.int
+                val metaLength = b.int
+                val metaOffset = at + RawClip.FRAME_HEADER_BYTES
+                if (length < 0 || metaLength < 0 || metaLength > size - metaOffset) break
+                val offset = metaOffset + metaLength
+                if (length > size - offset) break
+                list += Frame(timestamp, index, metaOffset, metaLength, offset, length)
+                at = offset + length
+            }
+            frames = list.sortedBy { it.index }
+        } catch (t: Throwable) {
+            runCatching { raf.close() }
+            throw t
         }
-        frames = list.sortedBy { it.index }
     }
 
     /** [frame]'s capture metadata, or null when its result never came. */

@@ -243,6 +243,28 @@ class ClipRecordTest {
         assertFalse(empty.dir.exists())
     }
 
+    @Test
+    fun clipReaderHandlesMalformedFilesAndOversizedFrameMetadataSafely() {
+        val badMagic = temp.newFile("bad-magic.slvraw").apply { writeBytes(ByteArray(RawClip.HEADER_BYTES)) }
+        var threw = false
+        try {
+            ClipReader(badMagic).use { }
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("bad magic should throw", threw)
+
+        // A valid header followed by a frame claiming Int.MAX_VALUE metadata length stops scanning cleanly.
+        val corruptFrame = temp.newFile("corrupt-frame.slvraw").apply {
+            val head = RawClip.header(RawClip.Header(8, 4, cfa = 0, black = IntArray(4), white = 1023, bin = 2, fps = 24, isoCeiling = 0))
+            val bogus = RawClip.frameHeader(1_000L, 0, payloadLength = 100, metaLength = Int.MAX_VALUE)
+            writeBytes(head + bogus)
+        }
+        ClipReader(corruptFrame).use { reader ->
+            assertEquals(emptyList<ClipReader.Frame>(), reader.frames)
+        }
+    }
+
     private fun result(shot: Shot, frames: Int) = RecordedClipResult(
         shot = shot, framesWritten = frames, durationMs = frames * 1000L / 30, width = 2048, height = 1536, fps = 30,
         exifOrientation = 6, firstFrameTimestampNs = 456L, hasAudio = true, audioStartNs = 123L, droppedFrames = 0,

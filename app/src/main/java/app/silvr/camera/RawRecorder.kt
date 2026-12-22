@@ -9,10 +9,13 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentSkipListMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,21 +73,24 @@ internal class RawRecorder(
         val failure: String?,
     )
 
-    private val outWidth = width / 2
-    private val outHeight = height / 2
+    private val binnedInWidth = width and 7.inv()
+    private val binnedInHeight = height and 3.inv()
+    val outWidth = binnedInWidth / 2
+    val outHeight = binnedInHeight / 2
+    private val bitShift = RawBin.shiftTo10Bit(white)
     private val rowBytes = RawBin.packedBytes(outWidth)
     val frameBytes = rowBytes * outHeight
     private val estimatedBytesPerSec = StorageMonitor.bytesPerSecond(outWidth, outHeight, fps, includeAudio)
 
     private val telemetry = TestTelemetry(context)
-    private val workers = Executors.newFixedThreadPool(WORKERS) { Thread(it, "SilvrRawBin").apply { isDaemon = true } }
+    private val workers: ExecutorService
     private val pool = ArrayBlockingQueue<ByteArray>(WORKERS + WRITE_QUEUE)
     private val written = ArrayBlockingQueue<Packed>(WORKERS + WRITE_QUEUE)
     private val inFlight = AtomicInteger()
-    private val channel = RandomAccessFile(file, "rw").channel
+    private val channel: FileChannel
     private val writer = Thread(::writeLoop, "SilvrRawWrite").apply { isDaemon = true }
-    private val logger = Executors.newSingleThreadScheduledExecutor { Thread(it, "SilvrRawLog").apply { isDaemon = true } }
-    private val scratch = ThreadLocal.withInitial { Scratch(width, outWidth) }
+    private val logger: ScheduledExecutorService
+    private val scratch = ThreadLocal.withInitial { Scratch(binnedInWidth, outWidth) }
 
     private val stats = FrameStats(fps) // guarded by itself
     private var frameIndex = 0 // camera thread
@@ -128,14 +134,41 @@ internal class RawRecorder(
     }
 
     init {
-        require(width % 8 == 0 && height % 4 == 0) { "RAW size ${width}x$height doesn't bin 2×2 into 10-bit groups" }
+        require(binnedInWidth >= 8 && binnedInHeight >= 4) { "RAW size ${width}x$height is too small to bin 2×2 into 10-bit groups" }
+        require(black.size == 4) { "Expected 4 CFA black levels, got ${black.size}" }
+        val headerBlack = IntArray(4) { RawBin.scaleTo10Bit(black[it], bitShift) }
+        val headerWhite = RawBin.scaleTo10Bit(white, bitShift).coerceAtLeast(1)
         repeat(WORKERS + WRITE_QUEUE) { pool.add(ByteArray(frameBytes)) }
-        channel.write(ByteBuffer.wrap(RawClip.header(RawClip.Header(outWidth, outHeight, cfa, black, white, bin = 2, fps = fps, isoCeiling = isoCeiling, colour = colour))))
-        writer.start()
-        logger.scheduleWithFixedDelay({ runCatching { onMonitorTick() } }, 250, 250, TimeUnit.MILLISECONDS)
+        val ch = RandomAccessFile(file, "rw").channel
+        var wPool: ExecutorService? = null
+        var logPool: ScheduledExecutorService? = null
+        try {
+            writeFully(
+                ch,
+                ByteBuffer.wrap(
+                    RawClip.header(
+                        RawClip.Header(outWidth, outHeight, cfa, headerBlack, headerWhite, bin = 2, fps = fps, isoCeiling = isoCeiling, colour = colour),
+                    ),
+                ),
+            )
+            wPool = Executors.newFixedThreadPool(WORKERS) { Thread(it, "SilvrRawBin").apply { isDaemon = true } }
+            logPool = Executors.newSingleThreadScheduledExecutor { Thread(it, "SilvrRawLog").apply { isDaemon = true } }
+            channel = ch
+            workers = wPool
+            logger = logPool
+            writer.start()
+            logger.scheduleWithFixedDelay({ runCatching { onMonitorTick() } }, 250, 250, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            runCatching { logPool?.shutdownNow() }
+            runCatching { wPool?.shutdownNow() }
+            runCatching { ch.close() }
+            runCatching { file.delete() }
+            throw t
+        }
         Log.i(
             TAG,
-            "raw $label start: ${width}x$height RAW → ${outWidth}x$outHeight binned, ${String.format(Locale.US, "%.2f", frameBytes / 1e6)} MB a frame, " +
+            "raw $label start: ${width}x$height RAW → ${outWidth}x$outHeight binned${if (bitShift > 0) " (>>$bitShift to 10-bit)" else ""}, " +
+                "${String.format(Locale.US, "%.2f", frameBytes / 1e6)} MB a frame, " +
                 "$WORKERS workers, battery ${fmt(batteryStartC)} °C, free ${fmt(freeBytes() / 1e9)} GB, file ${file.path}",
         )
     }
@@ -227,52 +260,59 @@ internal class RawRecorder(
         val shorts = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         val strideShorts = plane.rowStride / 2
         val s = scratch.get()!!
-        for (i in 0 until height / 4) {
+        for (i in 0 until binnedInHeight / 4) {
             for (k in 0 until 4) {
                 shorts.position((4 * i + k) * strideShorts)
-                shorts.get(s.rows[k], 0, width)
+                shorts.get(s.rows[k], 0, binnedInWidth)
             }
-            RawBin.binRows(s.rows[0], s.rows[1], s.rows[2], s.rows[3], width, s.out0, s.out1)
+            RawBin.binRows(s.rows[0], s.rows[1], s.rows[2], s.rows[3], binnedInWidth, s.out0, s.out1, bitShift)
             RawBin.pack10(s.out0, outWidth, dst, (2 * i) * rowBytes)
             RawBin.pack10(s.out1, outWidth, dst, (2 * i + 1) * rowBytes)
         }
     }
 
     private fun writeLoop() {
+        var writeFailed = false
         while (true) {
             val p = written.poll(100, TimeUnit.MILLISECONDS)
             if (p == null) {
                 if (stopping && inFlight.get() == 0 && written.isEmpty()) break
                 continue
             }
-            try {
-                val meta = metaFor(p.timestampNs)?.let { RawClip.meta(it) } ?: ByteArray(0).also { metaMissing.incrementAndGet() }
-                channel.write(
-                    arrayOf(
-                        ByteBuffer.wrap(RawClip.frameHeader(p.timestampNs, p.index, p.bytes.size, meta.size)),
-                        ByteBuffer.wrap(meta),
-                        ByteBuffer.wrap(p.bytes),
-                    ),
-                )
-                framesWritten.incrementAndGet()
-                bytesWritten.addAndGet((RawClip.FRAME_HEADER_BYTES + meta.size + p.bytes.size).toLong())
-                if (p.index < minWrittenIndex) {
-                    minWrittenIndex = p.index
-                    firstFrameTimestampNs = p.timestampNs
+            if (!writeFailed) {
+                try {
+                    val meta = metaFor(p.timestampNs)?.let { RawClip.meta(it) } ?: ByteArray(0).also { metaMissing.incrementAndGet() }
+                    writeFully(
+                        channel,
+                        arrayOf(
+                            ByteBuffer.wrap(RawClip.frameHeader(p.timestampNs, p.index, p.bytes.size, meta.size)),
+                            ByteBuffer.wrap(meta),
+                            ByteBuffer.wrap(p.bytes),
+                        ),
+                    )
+                    framesWritten.incrementAndGet()
+                    bytesWritten.addAndGet((RawClip.FRAME_HEADER_BYTES + meta.size + p.bytes.size).toLong())
+                    if (p.index < minWrittenIndex) {
+                        minWrittenIndex = p.index
+                        firstFrameTimestampNs = p.timestampNs
+                    }
+                    if (p.index > maxWrittenIndex) {
+                        maxWrittenIndex = p.index
+                        lastFrameTimestampNs = p.timestampNs
+                    }
+                } catch (e: Exception) {
+                    failure = failure ?: e.toString()
+                    writeFailed = true
+                    accepting = false
+                    Log.w(TAG, "raw $label: write failed", e)
                 }
-                if (p.index > maxWrittenIndex) {
-                    maxWrittenIndex = p.index
-                    lastFrameTimestampNs = p.timestampNs
-                }
-            } catch (e: Exception) {
-                failure = failure ?: e.toString()
-                Log.w(TAG, "raw $label: write failed", e)
             }
             pool.offer(p.bytes)
         }
     }
 
     private fun onMonitorTick() {
+        if (!accepting) return
         val now = System.nanoTime()
         val elapsedMs = ((now - startNs) / 1_000_000L).coerceAtLeast(0L)
         val avail = freeBytes()
@@ -285,6 +325,7 @@ internal class RawRecorder(
             includeAudio = includeAudio,
             pendingMp4Bytes = pending,
         )
+        if (!accepting) return
         onProgress?.invoke(
             Progress(
                 elapsedMs = elapsedMs,
@@ -296,6 +337,7 @@ internal class RawRecorder(
                 criticalStorage = remainingSec <= StorageMonitor.CRITICAL_REMAINING_SECONDS,
             ),
         )
+        if (!accepting) return
         if (onLowStorageStop != null &&
             StorageMonitor.shouldAutoStop(avail, elapsedMs, mp4BitrateBps, includeAudio, pending) &&
             storageLimitTriggered.compareAndSet(false, true)
@@ -337,11 +379,12 @@ internal class RawRecorder(
     /** Stops taking frames, waits for the workers and the writer, closes the file and returns [Result]. */
     fun finishWithResult(): Result {
         accepting = false
+        logger.shutdownNow()
+        runCatching { logger.awaitTermination(2, TimeUnit.SECONDS) }
         workers.shutdown()
         workers.awaitTermination(10, TimeUnit.SECONDS)
         stopping = true
         writer.join(30_000)
-        logger.shutdownNow()
         runCatching { channel.force(false) }
         runCatching { channel.close() }
         val t = synchronized(stats) { stats.total() }
@@ -388,6 +431,18 @@ internal class RawRecorder(
         const val WORKERS = 4
         /** Binned frames that may wait for the writer. */
         const val WRITE_QUEUE = 4
+
+        private fun writeFully(channel: FileChannel, buffer: ByteBuffer) {
+            while (buffer.hasRemaining()) channel.write(buffer)
+        }
+
+        private fun writeFully(channel: FileChannel, buffers: Array<ByteBuffer>) {
+            var idx = 0
+            while (idx < buffers.size) {
+                while (idx < buffers.size && !buffers[idx].hasRemaining()) idx++
+                if (idx < buffers.size) channel.write(buffers, idx, buffers.size - idx)
+            }
+        }
 
         private fun fmt(v: Float): String = String.format(Locale.US, "%.1f", v)
         private fun fmt(v: Double): String = String.format(Locale.US, "%.1f", v)
