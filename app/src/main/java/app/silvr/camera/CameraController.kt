@@ -899,7 +899,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             } else if (raw != null || jpeg != null) {
                 lifecycleScope.launch {
                     withContext(NonCancellable) {
-                        withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { pendingWrites.toList().forEach { it.await() } }
+                        withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { ArrayList(pendingWrites).forEach { it.await() } }
                     }
                     closeOnCameraThread(null, null, raw, jpeg)
                 }
@@ -2350,7 +2350,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
         // A frame already being written holds its reader's Image, which closing the reader would
         // close under it: a photo taken just before leaving the app would be lost.
         withContext(NonCancellable) {
-            if (withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { pendingWrites.toList().forEach { it.await() } } == null) {
+            if (withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { ArrayList(pendingWrites).forEach { it.await() } } == null) {
                 Log.w(TAG, "frames still writing after $FRAME_WRITE_DRAIN_MS ms; closing the camera's readers anyway")
             }
         }

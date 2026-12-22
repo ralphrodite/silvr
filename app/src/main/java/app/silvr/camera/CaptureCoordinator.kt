@@ -165,7 +165,7 @@ internal class CaptureCoordinator<I : Any, R : Any>(
     }
 
     suspend fun awaitPendingWrites(timeoutMs: Long = 2_000L) {
-        val active = ownWrites.toList()
+        val active = ArrayList(ownWrites)
         if (active.isEmpty()) return
         withTimeoutOrNull(timeoutMs) { active.forEach { it.await() } }
     }
