@@ -1,0 +1,28 @@
+# Gradle / Kotlin / IDE
+.gradle/
+.kotlin/
+/build/
+/app/build/
+local.properties
+.idea/
+*.iml
+hs_err_pid*.log
+replay_pid*.log
+
+# Signing keys and secrets
+*.keystore
+*.jks
+keystore.properties
+
+# Local device captures and test outputs
+captures/
+docs/design-review/
+
+# Native Rust engine build artifacts
+third_party/negs/target/
+third_party/negs/.host-test-bin/
+app/src/main/jniLibs/
+
+# Local AI editor settings
+.claude/settings.local.json
+.impeccable/

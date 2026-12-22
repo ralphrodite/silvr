@@ -1,0 +1,38 @@
+[package]
+name = "spektrafilm-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["apple-raw"]
+# Only compiled/linked on macOS. Disable for a portable rawler-only build.
+apple-raw = []
+# LibRaw (C++, vendor/libraw) for RAWs rawler can't decode. Never built for
+# the browser (wasm32): the dependency is native-only.
+# Silvr: LibRaw left out (crates/negs-libraw is not vendored); never enable.
+libraw = []
+precision-f64 = ["spektrafilm-math/precision-f64"]
+
+[dependencies]
+spektrafilm-math.workspace = true
+image.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+web-time.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rawler = "0.8"
+ab_glyph = "0.2.32"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[example]]
+name = "libraw_vs_rawler"
+required-features = ["libraw"]

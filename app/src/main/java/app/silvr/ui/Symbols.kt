@@ -1,0 +1,81 @@
+package app.silvr.ui
+
+import androidx.annotation.DrawableRes
+import app.silvr.R
+
+/**
+ * Silvr's icon registry: Material Symbols Rounded (Google, Apache License 2.0) as vector drawables
+ * in `res/drawable/ic_*.xml`, written by `tools/assets/icons/material_symbols.py`, with the filled style
+ * for selected states where one is used.
+ */
+enum class Symbol(
+    @param:DrawableRes val res: Int,
+    @param:DrawableRes val filled: Int = res,
+) {
+    FlashOn(R.drawable.ic_flash_on),
+    FlashOff(R.drawable.ic_flash_off),
+    FlashAuto(R.drawable.ic_flash_auto),
+    GridOn(R.drawable.ic_grid_on),
+    GridOff(R.drawable.ic_grid_off),
+    FilmRoll(R.drawable.ic_film_roll, filled = R.drawable.ic_film_roll_fill),
+    Settings(R.drawable.ic_settings),
+    CameraSwitch(R.drawable.ic_cameraswitch),
+    Style(R.drawable.ic_style, filled = R.drawable.ic_style_fill),
+    ArrowBack(R.drawable.ic_arrow_back),
+    ChevronBack(R.drawable.ic_chevron_back),
+    ChevronForward(R.drawable.ic_chevron_forward),
+    Info(R.drawable.ic_info),
+    Edit(R.drawable.ic_tune, filled = R.drawable.ic_tune_fill),
+    More(R.drawable.ic_more_horiz),
+    Share(R.drawable.ic_share),
+    Favorite(R.drawable.ic_heart, filled = R.drawable.ic_heart_fill),
+    FavoriteFill(R.drawable.ic_heart_fill),
+    Delete(R.drawable.ic_delete),
+    Close(R.drawable.ic_close),
+    Check(R.drawable.ic_check),
+    Undo(R.drawable.ic_undo),
+    Redo(R.drawable.ic_redo),
+    Exposure(R.drawable.ic_exposure),
+    Brightness(R.drawable.ic_brightness_6),
+    Sun(R.drawable.ic_wb_sunny),
+    Thermometer(R.drawable.ic_thermometer),
+    Tint(R.drawable.ic_palette),
+    Grain(R.drawable.ic_grain, filled = R.drawable.ic_grain_fill),
+    Halation(R.drawable.ic_flare),
+    Frame(R.drawable.ic_filter_frames),
+    Crop(R.drawable.ic_crop_free, filled = R.drawable.ic_crop_free_fill),
+    Straighten(R.drawable.ic_straighten),
+    Reset(R.drawable.ic_replay),
+    Raw(R.drawable.ic_raw_on),
+    Photo(R.drawable.ic_photo_library),
+    Sound(R.drawable.ic_volume_up),
+    SoundOff(R.drawable.ic_volume_off),
+    Vibration(R.drawable.ic_vibration),
+    Cinema(R.drawable.ic_movie),
+    Bw(R.drawable.ic_filter_b_and_w),
+    TabStyle(R.drawable.ic_style_fill),
+    TabAdjust(R.drawable.ic_tune_fill),
+    TabEffects(R.drawable.ic_grain_fill),
+    TabCrop(R.drawable.ic_crop_free_fill),
+
+    // Material 3 Expressive screen symbols (DESIGN.md).
+    PhotoCamera(R.drawable.ic_photo_camera, filled = R.drawable.ic_photo_camera_fill),
+    Videocam(R.drawable.ic_videocam, filled = R.drawable.ic_videocam_fill),
+    ChevronUp(R.drawable.ic_keyboard_arrow_up),
+    Advice(R.drawable.ic_tips_and_updates),
+    HoldStill(R.drawable.ic_back_hand_fill),
+    Storage(R.drawable.ic_sd_card),
+    Lock(R.drawable.ic_lock),
+    Preview(R.drawable.ic_visibility),
+    GridView(R.drawable.ic_grid_view),
+    Select(R.drawable.ic_check_circle),
+    Play(R.drawable.ic_play_arrow_fill),
+    Pause(R.drawable.ic_pause_fill),
+    AutoEdit(R.drawable.ic_auto_awesome, filled = R.drawable.ic_auto_awesome_fill),
+    Compare(R.drawable.ic_compare),
+    Paper(R.drawable.ic_description),
+    AllFilms(R.drawable.ic_apps),
+    Search(R.drawable.ic_search),
+    Colorize(R.drawable.ic_colorize),
+    Effects(R.drawable.ic_blur_on),
+}

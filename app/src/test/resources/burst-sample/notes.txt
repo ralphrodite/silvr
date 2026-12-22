@@ -1,0 +1,2 @@
+cropped 512x384 at (880, 1200) by tools/make_burst_sample.py
+merged 4 frames 4096×3072: ratios [1.00, 1.00, 1.03, 0.27], headroom 2.00 EV, noise σ² ≈ 5.33·v + 0.2, offsets [(0, 0), (0, -2), (0, 6), (-6, 26)], tiles moved ["2826/3072", "2990/3072", "3062/3072"], kept 51.3% (asked [1.00, –, –, –], measured [1.00, 1.00, 1.03, 0.27]); ref read 30+16 ms, frames [152, 159, 140], wait 161 ms, merge 196 ms

@@ -1,0 +1,931 @@
+package app.silvr.ui.expressive
+
+import androidx.activity.BackEventCompat
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularWavyProgressIndicator
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FloatingToolbarDefaults
+import androidx.compose.material3.HorizontalFloatingToolbar
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MediumFlexibleTopAppBar
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBarScrollBehavior
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import app.silvr.ui.LocalHaptics
+import app.silvr.ui.Silvr
+import app.silvr.ui.SilvrColors
+import app.silvr.ui.SilvrShape
+import app.silvr.ui.SilvrSize
+import app.silvr.ui.Space
+import app.silvr.ui.Symbol
+import app.silvr.ui.rememberReducedMotion
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+// ---- Sheets and dialogs ---------------------------------------------------------------------------
+
+/**
+ * Silvr's bottom sheet: a Material 3 modal sheet, fully expanded,
+ * 28 dp top corners on `surfaceLow`, a title row with an optional [headerAction]. Set
+ * [dismissEnabled] to false while an export or destructive operation is running.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SilvrSheet(
+    title: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    note: String? = null,
+    dismissEnabled: Boolean = true,
+    headerAction: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val canDismiss = rememberUpdatedState(dismissEnabled)
+    val confirmValueChange = remember(canDismiss) {
+        { value: SheetValue -> canDismiss.value || value != SheetValue.Hidden }
+    }
+    val enabledValues = remember { setOf(SheetValue.Hidden, SheetValue.Expanded) }
+    val state = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        confirmValueChange = confirmValueChange,
+        enabledValues = enabledValues,
+    )
+    ModalBottomSheet(
+        onDismissRequest = { if (dismissEnabled) onDismiss() },
+        modifier = modifier,
+        sheetState = state,
+        shape = SilvrShape.SheetTop,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        scrimColor = SilvrColors.scrim,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = dismissEnabled),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.x4)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(Space.x4),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
+                )
+                if (note != null) {
+                    Text(note, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                headerAction?.invoke()
+            }
+            content()
+        }
+    }
+}
+
+/**
+ * Silvr's dialog: Material 3 alert dialog, dismissive action on
+ * the left. [destructive] writes the confirm action in the error colour (Delete, Purge). Use
+ * [onDismissAction] when tapping the dismiss button differs from backing out (e.g. Discard).
+ */
+@Composable
+fun SilvrDialog(
+    title: String,
+    message: String,
+    onDismiss: () -> Unit,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    modifier: Modifier = Modifier,
+    dismissLabel: String = "Cancel",
+    onDismissAction: () -> Unit = onDismiss,
+    destructive: Boolean = false,
+) {
+    val haptics = LocalHaptics.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = {
+                haptics?.click()
+                onConfirm()
+            }) {
+                Text(
+                    confirmLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (destructive) SilvrColors.error else MaterialTheme.colorScheme.primary,
+                )
+            }
+        },
+        modifier = modifier,
+        dismissButton = {
+            TextButton(onClick = onDismissAction) {
+                Text(dismissLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
+        },
+        title = { Text(title, style = MaterialTheme.typography.headlineSmall) },
+        text = { Text(message, style = MaterialTheme.typography.bodyMedium) },
+        shape = SilvrShape.ExtraLarge,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+// ---- Segmented lists ------------------------------------------------------------------------------
+
+/** The corner shape of row [index] of [count] in a segmented list group. */
+internal fun listRowShape(index: Int, count: Int): Shape = when {
+    count <= 1 -> SilvrShape.ListOnly
+    index == 0 -> SilvrShape.ListFirst
+    index == count - 1 -> SilvrShape.ListLast
+    else -> SilvrShape.ListMiddle
+}
+
+/** A section header in the film tint (Settings, sheets). */
+@Composable
+fun SectionHeader(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = modifier
+            .padding(start = Space.x1, top = Space.x5, bottom = Space.x2)
+            .semantics { heading() },
+    )
+}
+
+/**
+ * An M3 Expressive segmented list group: [count] rows 2 dp apart, the
+ * group's outer corners rounded. [row] draws row `index` and is handed its corner shape.
+ */
+@Composable
+fun ListGroup(
+    count: Int,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    row: @Composable (index: Int, shape: Shape) -> Unit,
+) {
+    Column(modifier.fillMaxWidth()) {
+        if (title != null) SectionHeader(title)
+        Column(verticalArrangement = Arrangement.spacedBy(SilvrSize.ListGap)) {
+            for (index in 0 until count) row(index, listRowShape(index, count))
+        }
+    }
+}
+
+/** A list row: optional leading symbol or [leadingContent], title, description, trailing value or [trailing] slot. */
+@Composable
+fun ListRow(
+    title: String,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    value: String? = null,
+    valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    leading: Symbol? = null,
+    leadingContent: (@Composable () -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = SilvrSize.ListRowMin)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Row(
+            Modifier.padding(horizontal = Space.x4, vertical = Space.x3),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.x4),
+        ) {
+            if (leadingContent != null) {
+                leadingContent()
+            } else if (leading != null) {
+                Icon(
+                    painterResource(leading.res),
+                    contentDescription = null,
+                    tint = onSurfaceVariant,
+                    modifier = Modifier.size(SilvrSize.Icon),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (description != null) {
+                    Text(description, style = MaterialTheme.typography.bodySmall, color = onSurfaceVariant)
+                }
+            }
+            if (value != null) {
+                Text(value, style = MaterialTheme.typography.bodyMedium, color = valueColor, maxLines = 1)
+            }
+            trailing?.invoke()
+        }
+    }
+}
+
+/** A list row with a Material 3 switch; the whole row toggles. */
+@Composable
+fun SwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    leading: Symbol? = null,
+) {
+    val haptics = LocalHaptics.current
+    val scheme = MaterialTheme.colorScheme
+    ListRow(
+        title = title,
+        shape = shape,
+        modifier = modifier,
+        description = description,
+        leading = leading,
+        onClick = {
+            haptics?.selection()
+            onCheckedChange(!checked)
+        },
+        trailing = {
+            Switch(
+                checked = checked,
+                onCheckedChange = { next ->
+                    haptics?.selection()
+                    onCheckedChange(next)
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = scheme.onPrimary,
+                    checkedTrackColor = scheme.primary,
+                    uncheckedThumbColor = scheme.outline,
+                    uncheckedTrackColor = scheme.surfaceContainerHighest,
+                    uncheckedBorderColor = scheme.outline,
+                ),
+            )
+        },
+    )
+}
+
+// ---- Screens ----------------------------------------------------------------------------------------
+
+/** Segmented list-group row holding a title, optional caption, and selector control below. */
+@Composable
+fun ChoiceListRow(
+    title: String,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            Modifier.padding(horizontal = Space.x4, vertical = Space.x3),
+            verticalArrangement = Arrangement.spacedBy(Space.x2),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(Space.x1)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (description != null) {
+                    Text(
+                        description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            content()
+        }
+    }
+}
+
+/** Tonal crimson confirmation trigger (`Purge`, `Delete`) paired with a destructive [SilvrDialog]. */
+@Composable
+fun SilvrDestructiveButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentDescription: String = label,
+) {
+    val haptics = LocalHaptics.current
+    val reducedMotion = rememberReducedMotion()
+    Button(
+        onClick = {
+            haptics?.tick()
+            onClick()
+        },
+        enabled = enabled,
+        modifier = modifier
+            .defaultMinSize(minHeight = SilvrSize.TouchTarget)
+            .semantics { this.contentDescription = contentDescription },
+        shapes = ButtonDefaults.shapes(
+            shape = SilvrShape.Full,
+            pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+        ),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = SilvrColors.errorContainer,
+            contentColor = SilvrColors.onErrorContainer,
+            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+        ),
+        border = BorderStroke(
+            Space.StateStroke,
+            if (enabled) SilvrColors.error.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/**
+ * M3 Expressive collapsing medium top bar for Settings and RAW Archive, driven by
+ * [scrollBehavior] (`TopAppBarDefaults.exitUntilCollapsedScrollBehavior()`).
+ */
+@Composable
+fun SilvrCollapsingTopBar(
+    title: String,
+    onBack: () -> Unit,
+    scrollBehavior: TopAppBarScrollBehavior,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    backDescription: String = "Back",
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val reducedMotion = rememberReducedMotion()
+    MediumFlexibleTopAppBar(
+        title = {
+            Text(
+                title,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.semantics { heading() },
+            )
+        },
+        subtitle = if (subtitle != null) {
+            {
+                Text(
+                    subtitle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            null
+        },
+        modifier = modifier,
+        navigationIcon = {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.semantics { contentDescription = backDescription },
+                shapes = IconButtonDefaults.shapes(
+                    shape = SilvrShape.Full,
+                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                ),
+            ) {
+                Icon(painterResource(Symbol.ArrowBack.res), contentDescription = null)
+            }
+        },
+        actions = actions,
+        windowInsets = TopAppBarDefaults.windowInsets.union(
+            WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+        ),
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+        scrollBehavior = scrollBehavior,
+    )
+}
+
+/** A top bar: back, a title with an optional subtitle, then [actions]. */
+@Composable
+fun SilvrTopBar(
+    title: String?,
+    onBack: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    backDescription: String = "Back",
+    backSymbol: Symbol = Symbol.ArrowBack,
+    containerColor: Color = Color.Unspecified,
+    contentColor: Color = MaterialTheme.colorScheme.onSurface,
+    subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    titleStyle: TextStyle = MaterialTheme.typography.titleLarge,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val reducedMotion = rememberReducedMotion()
+    Row(
+        modifier
+            .fillMaxWidth()
+            .then(if (containerColor != Color.Unspecified) Modifier.background(containerColor) else Modifier)
+            .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .heightIn(min = SilvrSize.TopBar)
+            .padding(horizontal = Space.x1),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onBack != null) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.semantics { contentDescription = backDescription },
+                shapes = IconButtonDefaults.shapes(
+                    shape = SilvrShape.Full,
+                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                ),
+            ) {
+                Icon(painterResource(backSymbol.res), contentDescription = null, tint = contentColor)
+            }
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .padding(start = Space.x1),
+        ) {
+            if (title != null) {
+                Text(
+                    title,
+                    color = contentColor,
+                    style = titleStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            }
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = subtitleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        actions()
+    }
+}
+
+/** A screen scaffold on the dynamic surface (or [SilvrColors.photoMatte] for photo screens). */
+@Composable
+fun SilvrScreen(
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surface,
+    contentColor: Color = MaterialTheme.colorScheme.onSurface,
+    topBar: @Composable () -> Unit = {},
+    bottomBar: @Composable () -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit,
+) {
+    Scaffold(
+        modifier = modifier,
+        topBar = topBar,
+        bottomBar = bottomBar,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        contentWindowInsets = WindowInsets.safeDrawing,
+        content = content,
+    )
+}
+
+// ---- Floating toolbar --------------------------------------------------------------------------
+
+/**
+ * One item in a floating toolbar. [selected] expands into a filled pill with its [label] (editor
+ * tabs); [active] stays an icon button in its filled symbol and film tint (e.g. a starred photo).
+ * On [primary] FAB items, [emphasized] false softens the FAB to `secondaryContainer` (clean save).
+ */
+@Immutable
+data class ToolbarItem(
+    val symbol: Symbol,
+    val label: String,
+    val onClick: () -> Unit,
+    val selected: Boolean = false,
+    val active: Boolean = false,
+    val destructive: Boolean = false,
+    val enabled: Boolean = true,
+    val emphasized: Boolean = true,
+)
+
+private const val DISABLED_TOOLBAR_ALPHA = 0.38f
+
+/** M3E spring entrance for [SilvrFloatingToolbar] (`defaultSpatialSpec` slide + `fastEffectsSpec` fade). */
+@Composable
+internal fun silvrToolbarEnter(reducedMotion: Boolean): EnterTransition {
+    if (reducedMotion) return fadeIn(snap())
+    val slideSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val fadeSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    return slideInVertically(animationSpec = slideSpec) { it } + fadeIn(animationSpec = fadeSpec)
+}
+
+/** M3E spring exit for [SilvrFloatingToolbar] (`defaultSpatialSpec` slide + `fastEffectsSpec` fade). */
+@Composable
+internal fun silvrToolbarExit(reducedMotion: Boolean): ExitTransition {
+    if (reducedMotion) return fadeOut(snap())
+    val slideSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val fadeSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    return slideOutVertically(animationSpec = slideSpec) { it } + fadeOut(animationSpec = fadeSpec)
+}
+
+/**
+ * The M3 Expressive floating toolbar (viewer actions, roll selection actions, the editor's tabs),
+ * with optional [primary] attached as its FAB (Edit, Save, Retry; null omits the FAB, e.g. for
+ * developed clips or selection mode). No shadow: the Flat rule.
+ */
+@Composable
+fun SilvrFloatingToolbar(
+    items: List<ToolbarItem>,
+    modifier: Modifier = Modifier,
+    primary: ToolbarItem? = null,
+) {
+    val haptics = LocalHaptics.current
+    val reducedMotion = rememberReducedMotion()
+    val scheme = MaterialTheme.colorScheme
+    val colorSpec = if (reducedMotion) snap<Color>() else MaterialTheme.motionScheme.fastEffectsSpec()
+    val sizeSpec = if (reducedMotion) snap<IntSize>() else MaterialTheme.motionScheme.fastSpatialSpec()
+    val colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors(
+        toolbarContainerColor = scheme.surfaceContainerHigh,
+        toolbarContentColor = scheme.onSurface,
+        fabContainerColor = scheme.primary,
+        fabContentColor = scheme.onPrimary,
+    )
+    val toolbarContent: @Composable RowScope.() -> Unit = {
+        items.forEach { item ->
+            if (item.selected) {
+                ToggleButton(
+                    checked = true,
+                    onCheckedChange = { item.onClick() },
+                    enabled = item.enabled,
+                    colors = ToggleButtonDefaults.colors(
+                        checkedContainerColor = scheme.primary,
+                        checkedContentColor = scheme.onPrimary,
+                    ),
+                ) {
+                    Icon(painterResource(item.symbol.filled), contentDescription = null, modifier = Modifier.size(SilvrSize.IconSmall))
+                    Text(item.label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = Space.x2))
+                }
+            } else {
+                val contentColor by animateColorAsState(
+                    targetValue = when {
+                        item.destructive -> SilvrColors.error
+                        item.active -> scheme.primary
+                        else -> scheme.onSurface
+                    },
+                    animationSpec = colorSpec,
+                    label = "toolbarIconColor",
+                )
+                IconButton(
+                    onClick = {
+                        haptics?.tick()
+                        item.onClick()
+                    },
+                    enabled = item.enabled,
+                    modifier = Modifier.semantics { contentDescription = item.label },
+                    shapes = IconButtonDefaults.shapes(
+                        shape = SilvrShape.Full,
+                        pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                    ),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        contentColor = contentColor,
+                        disabledContentColor = scheme.onSurfaceVariant.copy(alpha = DISABLED_TOOLBAR_ALPHA),
+                    ),
+                ) {
+                    Icon(painterResource(if (item.active) item.symbol.filled else item.symbol.res), contentDescription = null)
+                }
+            }
+        }
+    }
+    if (primary == null) {
+        HorizontalFloatingToolbar(
+            expanded = true,
+            modifier = modifier.animateContentSize(animationSpec = sizeSpec),
+            colors = colors,
+            expandedShadowElevation = Space.Zero,
+            collapsedShadowElevation = Space.Zero,
+            content = toolbarContent,
+        )
+    } else {
+        val fabBg by animateColorAsState(
+            targetValue = when {
+                !primary.enabled -> scheme.surfaceContainerHighest
+                primary.destructive -> SilvrColors.errorContainer
+                primary.emphasized -> scheme.primary
+                else -> scheme.secondaryContainer
+            },
+            animationSpec = colorSpec,
+            label = "toolbarFabBg",
+        )
+        val fabFg by animateColorAsState(
+            targetValue = when {
+                !primary.enabled -> scheme.onSurfaceVariant.copy(alpha = DISABLED_TOOLBAR_ALPHA)
+                primary.destructive -> SilvrColors.onErrorContainer
+                primary.emphasized -> scheme.onPrimary
+                else -> scheme.onSecondaryContainer
+            },
+            animationSpec = colorSpec,
+            label = "toolbarFabFg",
+        )
+        HorizontalFloatingToolbar(
+            expanded = true,
+            floatingActionButton = {
+                FloatingToolbarDefaults.VibrantFloatingActionButton(
+                    onClick = {
+                        if (primary.enabled) {
+                            haptics?.click()
+                            primary.onClick()
+                        }
+                    },
+                    modifier = Modifier.semantics { contentDescription = primary.label },
+                    containerColor = fabBg,
+                    contentColor = fabFg,
+                ) {
+                    Icon(painterResource(primary.symbol.res), contentDescription = null)
+                }
+            },
+            modifier = modifier.animateContentSize(animationSpec = sizeSpec),
+            colors = colors,
+            expandedShadowElevation = Space.Zero,
+            collapsedShadowElevation = Space.Zero,
+            content = toolbarContent,
+        )
+    }
+}
+
+/** Compact circular status dot (`live` amber for warnings/advisor, `primary` for edited markers). */
+@Composable
+fun StatusDot(live: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .size(SilvrSize.SwatchDot)
+            .background(if (live) SilvrColors.live else MaterialTheme.colorScheme.primary, SilvrShape.Full),
+    )
+}
+
+// ---- Develop indicators and histogram -------------------------------------------------------------
+
+/**
+ * A shot or clip developing, over its frame: the M3E loading indicator in the live colour,
+ * contained, with an optional live status pill beneath (e.g. `"Developing clip · 37%"`).
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun DevelopIndicator(
+    modifier: Modifier = Modifier,
+    label: String? = null,
+) {
+    if (label == null) {
+        Box(modifier.semantics { contentDescription = "Developing" }) {
+            ContainedLoadingIndicator(
+                containerColor = Silvr.overlay,
+                indicatorColor = SilvrColors.live,
+            )
+        }
+    } else {
+        Column(
+            modifier = modifier.semantics(mergeDescendants = true) { contentDescription = label },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Space.x3),
+        ) {
+            ContainedLoadingIndicator(
+                containerColor = Silvr.overlay,
+                indicatorColor = SilvrColors.live,
+            )
+            StatusPill(text = label, tone = StatusTone.Caution)
+        }
+    }
+}
+
+/**
+ * A tile developing in the roll grid: compact wavy ring in the live colour over the dark overlay.
+ * When [progress] is non-null (`0f..1f`), renders determinate progress for an active clip develop.
+ */
+@Composable
+fun TileDevelopRing(
+    modifier: Modifier = Modifier,
+    progress: Float? = null,
+) {
+    val strokePx = with(LocalDensity.current) { SilvrSize.SelectedOutline.toPx() }
+    val stroke = remember(strokePx) { Stroke(width = strokePx) }
+    val clamped = progress?.coerceIn(0f, 1f)
+    Box(
+        modifier
+            .size(SilvrSize.TileDevelop)
+            .background(Silvr.overlay, SilvrShape.Full)
+            .padding(Space.x1)
+            .semantics {
+                contentDescription = if (clamped != null) "Developing, ${(clamped * 100).toInt()}%" else "Developing"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (clamped != null) {
+            CircularWavyProgressIndicator(
+                progress = { clamped },
+                modifier = Modifier.fillMaxSize(),
+                color = SilvrColors.live,
+                trackColor = SilvrColors.liveContainer,
+                stroke = stroke,
+                trackStroke = stroke,
+            )
+        } else {
+            CircularWavyProgressIndicator(
+                modifier = Modifier.fillMaxSize(),
+                color = SilvrColors.live,
+                trackColor = SilvrColors.liveContainer,
+                stroke = stroke,
+                trackStroke = stroke,
+            )
+        }
+    }
+}
+
+/** Indeterminate M3E wavy linear progress bar for storage measurement and batch scans. */
+@Composable
+fun SilvrWavyLinearProgress(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
+) {
+    val strokePx = with(LocalDensity.current) { SilvrSize.ProgressStroke.toPx() }
+    val stroke = remember(strokePx) { Stroke(width = strokePx, cap = StrokeCap.Round) }
+    LinearWavyProgressIndicator(
+        modifier = modifier.fillMaxWidth(),
+        color = color,
+        trackColor = trackColor,
+        stroke = stroke,
+        trackStroke = stroke,
+    )
+}
+
+/** Determinate M3E wavy linear progress bar for storage breakdown fractions. */
+@Composable
+fun SilvrWavyLinearProgress(
+    progress: () -> Float,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
+) {
+    val strokePx = with(LocalDensity.current) { SilvrSize.ProgressStroke.toPx() }
+    val stroke = remember(strokePx) { Stroke(width = strokePx, cap = StrokeCap.Round) }
+    LinearWavyProgressIndicator(
+        progress = progress,
+        modifier = modifier.fillMaxWidth(),
+        color = color,
+        trackColor = trackColor,
+        stroke = stroke,
+        trackStroke = stroke,
+    )
+}
+
+/** Smooth-bar luminance histogram sparkline for the viewer matte and details sheet. */
+@Composable
+fun SilvrHistogramSpark(
+    bins: FloatArray,
+    modifier: Modifier = Modifier,
+    color: Color = SilvrColors.onPhotoMatte.copy(alpha = 0.78f),
+    trackColor: Color = SilvrColors.onPhotoMatte.copy(alpha = 0.16f),
+) {
+    Canvas(modifier.semantics { contentDescription = "Luminance histogram" }) {
+        if (bins.isEmpty()) return@Canvas
+        val col = size.width / bins.size
+        val barW = (col * 0.72f).coerceAtLeast(1f)
+        val radius = CornerRadius(barW / 2f, barW / 2f)
+        drawLine(trackColor, Offset(0f, size.height - 0.5f), Offset(size.width, size.height - 0.5f), strokeWidth = 1f)
+        bins.forEachIndexed { i, v ->
+            val h = (v.coerceIn(0f, 1f) * size.height).coerceAtLeast(if (v > 0f) 2f else 0f)
+            if (h > 0f) {
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(i * col + (col - barW) / 2f, size.height - h),
+                    size = Size(barW, h),
+                    cornerRadius = radius,
+                )
+            }
+        }
+    }
+}
+
+/** Wraps a pushed destination so Android's predictive-back gesture scales and rounds the screen cleanly. */
+@Composable
+fun PredictiveBackScreen(onBack: () -> Unit, enabled: Boolean = true, content: @Composable () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val progress = remember { Animatable(0f) }
+    var edge by remember { mutableFloatStateOf(0f) }
+    val reducedMotion = rememberReducedMotion()
+    val cancelSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.defaultSpatialSpec()
+    PredictiveBackHandler(enabled = enabled) { flow ->
+        try {
+            flow.collect { event ->
+                edge = if (event.swipeEdge == BackEventCompat.EDGE_LEFT) -1f else 1f
+                progress.snapTo(event.progress)
+            }
+            onBack()
+        } catch (_: CancellationException) {
+            scope.launch { progress.animateTo(0f, cancelSpec) }
+        }
+    }
+    Box(
+        Modifier.fillMaxSize().graphicsLayer {
+            val p = progress.value
+            if (p > 0f) {
+                val s = 1f - 0.1f * p
+                scaleX = s
+                scaleY = s
+                translationX = edge * p * size.width * 0.08f
+                shape = RoundedCornerShape(Space.x8 * p)
+                clip = true
+            }
+        },
+    ) { content() }
+}

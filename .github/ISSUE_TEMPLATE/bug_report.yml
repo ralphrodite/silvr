@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a crash, capture issue, colorimetric bug, or UI glitch in Silvr
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Because Android Camera2 RAW and Vulkan drivers vary across
+        devices, please include your device details below.
+
+  - type: input
+    id: device
+    attributes:
+      label: Device Model & SoC / GPU
+      placeholder: "e.g., Pixel 9 Pro (Tensor G4 / Mali-G715) or POCO X7 Pro (Dimensity 8400 / Mali-G720)"
+    validations:
+      required: true
+
+  - type: input
+    id: android
+    attributes:
+      label: Android Version & ROM
+      placeholder: "e.g., Android 16 (stock), LineageOS 22"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Silvr Version & Build Type
+      placeholder: "e.g., v0.1.0 release APK (or commit SHA)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including which mode (HDR, Night, RAW, JPEG, Video, Editor) and film stock were active.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Load Portra 400
+        2. Switch to RAW HDR
+        3. Tap shutter...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logcat / Diagnostics (optional)
+      description: Output from `adb logcat -d -s Silvr:* NegsEngine:* SilvrClip:* AndroidRuntime:E`
+      render: shell

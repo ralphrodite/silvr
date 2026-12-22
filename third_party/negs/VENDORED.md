@@ -1,0 +1,119 @@
+# Vendored negs
+
+- Source: https://github.com/noahhaasis/negs
+- Commit: `main` at `7127deb6` (0.21.0 plus `3badf8d`, 2026-11-30), with `25376c97` from
+  `release-0.20.3` (Athanor 2026 beta 2.1, not yet in a release). Every negs release is marked
+  prerelease. Merged into Silvr's copy on 2026-12-01; the copy before it was `ecdd8550`
+  (2026-11-05, between 0.13.0 and 0.14.0).
+- License: GPL-3.0-only (`LICENSE`); profiles and tables CC BY-SA 4.0 (`data/*_LICENSE.txt`,
+  `data/CHANGELOG.txt`).
+
+Copied: the workspace manifest and lockfile, the engine crates (`core`, `gpu`, `math`,
+`model`, `io`, `native`, `shaders`), `vendor/rawler` and `data/`.
+Left out: the apps (macOS, Windows, Linux, web, Android), the CLI, the wasm crates,
+`negs-library`, LibRaw (`crates/negs-libraw`, `vendor/libraw`: see below), docs, research and
+`data/profile-sources` (the datasheets the profiles were prepared from, not read at run time).
+
+## Local changes
+
+`tools/build/patch_negs_android.py`: the workspace trimmed to the engine crates, the `android` and
+`android-dev` profiles, and LibRaw left out of `spektrafilm-io` (Silvr develops its own DNGs,
+which rawler reads; LibRaw would add a C++ build to every engine build). Upstream gates the
+engine for Android itself since 0.20.2.
+
+Silvr's engine modifications, made here directly:
+
+- **RAW HDR merge:** `spektrafilm-io/src/raw_merge.rs` (streaming merge during the burst) and
+  the `merge_start`, `merge_frame`, `merge_cancel` and `merge_finish` commands in
+  `spektrafilm-native/src/main.rs`, which pre-decode the merged frame for the next render
+  (`PredecodedSource`) and drop the session's caches for it (`invalidate_path`).
+- **Handheld long exposure** (`docs/plan-handheld-long-exposure.md` in Silvr):
+  `StreamingLongExposure` and `merge_files_long` in `raw_merge.rs`, a second merge mode for a
+  burst of short frames that adds up to one slow speed. Each frame is lined up by one global
+  shift (`align`, in whole 2×2 quads), never tile by tile, and added to a running sum with equal
+  weight and no ghost rejection, then dropped (at most `LONG_FRAMES_IN_FLIGHT` frames held).
+  `merge_start` and `merge_finish` take `long_exposure` (`MergeSession` in `main.rs`); a streamed
+  session is used only when its mode matches the finish's. `gain_ev` is 0.
+- **Engine process** (`spektrafilm-native/src/main.rs`): render and save report `timing_ms`; a
+  render whose preview path is `/dev/null` (a develop) writes no display image and skips the
+  GPU RGBA8 preview; no film histogram (`SILVR_FILM_HISTOGRAM`, Silvr has no tone graph).
+  Upstream's bounded preview decode runs only when a request or
+  `SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS` asks for it, which Silvr doesn't.
+- **Clip frames** (`spektrafilm-native/src/main.rs`): a render's `prefetch` names the next clip
+  frame (its input, generation and params); once the render's film chain is on the GPU, negs
+  decodes and chroma-denoises that frame on a `negs-prefetch` thread (`begin_prefetch`,
+  `PrefetchSlot`, `decode_whole`), and the next render's `load_source` takes it when its path,
+  generation, file signature, white balance, lens correction, denoise and interpretation all
+  match. The slot is separate from RAW HDR's `predecoded`; a dropped slot waits for its thread;
+  `release_film_cache` and `invalidate_path` drop it. The GPU RGBA8 render answer reports
+  `timing_ms` (with `write`) and both render answers `prefetched` and `prefetching`.
+- **Chroma denoise** (`spektrafilm-io/src/denoise.rs`, `io.raw_chroma_denoise`): applied to a
+  RAW as it is read (`load_source`), kept by presets. Separate from upstream's scanner colour
+  noise reduction, which works on the scan.
+- **White balance:** a `cast` the camera matrix keeps (`white_balance.rs`, `wb_tests.rs`), the
+  dual-illuminant matrix interpolated by mired (`vendor/rawler/src/rawimage.rs`
+  `resolve_d65_color_matrix`, `chromatic_adaption.rs`, `imgop/develop.rs`), and `calibrate`
+  adapting to D65 for any white balance but As shot (`wb_target_cct`). Upstream's DNG
+  `AnalogBalance` correction (0.20.3) is kept on top.
+- **DNG lens shading:** `spektrafilm-io/src/lens/{mod.rs,dng.rs,tests.rs}` and `src/lib.rs`
+  apply `OpcodeList2` `GainMap`s to linearised sensor data before demosaic when
+  `io.lens_correction.enabled`, keeping `keep_vignette` percent of the light falloff
+  (`GainMaps::keeping_falloff`) and normalising highlight headroom against the corner gain
+  (`calibrate_with_gains_cct`). Upstream added its own `GainMap` support in 0.20.2
+  (`src/gain_map.rs`, applied unconditionally). Silvr's develops use Silvr's
+  (`develop_rawler_with` passes no upstream maps, `develop_decoded_full` takes one or the
+  other, never both); upstream's still runs on the bounded decode paths, which Silvr doesn't use.
+- **JPEG:** `spektrafilm-io/src/jpeg_fast.rs`, a parallel strip encoder `save.rs` uses for JPEGs.
+- **GPU film chain, tuned on the Mali-G720** (`spektrafilm-gpu/src/wgpu_backend.rs` and
+  `spektrafilm-shaders/wgsl`):
+  - `H6` reduced-resolution broad blurs (`downsample_area.wgsl`, `upsample_bilinear_add.wgsl`,
+    `ReducedBlurGroup`): halation `scatter_tail` and bounces at `scale=2`/`4`, DIR couplers'
+    `dir_tail` at `scale=8`; `scatter_core` and `dir_size` stay full resolution. In a tiled
+    export these reduce each tile on its own, so tiles may not match a whole-frame export
+    bit for bit (Silvr doesn't use tiled export yet).
+  - Compacted `SpectralTap` uniforms in `print_spectral` and `scan_spectral`
+    (`MAX_SPECTRAL_TAPS = 128`).
+  - Grain: contiguous unblurred sub-layers drawn in one pass (`grain.wgsl`,
+    `MAX_GRAIN_LAYERS = 16`) with upstream's tile origin, so the grain is drawn per frame
+    pixel; coalesced reads in `grain_sum_reduce.wgsl` with upstream's exact integer sums;
+    zero-radius `ref_blur` skipped (`ref_blur_effective`).
+  - Work groups capped at 128 threads on Mali (`preferred_max_workgroup_size`), and at 256 on
+    Android Adreno as upstream does.
+  - Clip develop speed-ups (2026-12-03), each rendering upstream's bits:
+    - The density lookup (`density_curve_interp.wgsl` mode 2, `density_grid_mode`) guesses the
+      knot from the mean step and walks to the one the bisect finds, for grids that never fall
+      (every profile: evenly spaced to within 2e-5 of a step, which `is_uniform` rejects;
+      `silvr_speed_tests`).
+    - Glare keeps its blurred field (`GlareField`, `glare_keep.wgsl`, `glare_apply.wgsl`'s
+      `stride`) for the next untiled chains of the same size and glare, at most two fields of up
+      to 32 MiB, dropped by `release_glare_cache` (the `release_film_cache` command and a
+      brightness reference) and not by a new source (`spektrafilm-core/tests/glare_cache.rs`).
+  - `SPEKTRAFILM_POOL_MIB` overrides the image pool's budget (64 MiB on Android), for timing
+    runs.
+- **Grain seed** (`spektrafilm-core/src/{params.rs,grain.rs}`, `spektrafilm-model/src/grain.rs`):
+  `film_render.grain.seed` (default 0) picks the grain pattern, mixed through `seed_offset`
+  into the GPU `base_seed` and every CPU stream seed; seed 0 is upstream's grain. A video
+  develops each frame with its own seed.
+- **Film stages and optics** (`14e78f6`): opt-in CPU physics that turn off the GPU-resident
+  chain when used (`Pipeline::uses_tier3_cpu_physics`: lens falloff, reciprocity failure,
+  oblique halation scatter, the Callier effect; `stages/filming.rs`, `stages/printing.rs`,
+  `print_morph.rs`, `spektrafilm-model/src/diffusion.rs`), and `film_render.reciprocity_failure`.
+- Smaller fixes: rawler's Kang (2002) `yc` branches (`5eadffb`), `bounded.rs` calibrating with
+  a 2-row halo like the full develop, `metadata.rs` and `raw/mod.rs` changes for the above.
+
+For the exact list: `git diff` this folder against the upstream commit above (minus the paths
+left out), as the upgrade below does.
+
+## To upgrade
+
+Silvr's changes are carried by a three-way merge, not by re-applying patches:
+
+1. Clone negs; make a branch at the commit above; copy this folder's committed files over the
+   same paths (`git archive HEAD third_party/negs`) and commit that.
+2. Merge the new upstream commit into that branch and resolve the conflicts, keeping each
+   change listed above.
+3. Run `python tools/build/patch_negs_android.py <clone>`.
+4. Copy the same paths back here (without `data/profile-sources` and `vendor/libraw`), update
+   the commit above and this list, then build (`./gradlew buildEngine` or
+   `tools/build/build_engine.sh` / `tools/build/build_engine.ps1`) and run the engine's
+   tests.

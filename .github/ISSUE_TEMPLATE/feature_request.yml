@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose an improvement or new capability for Silvr
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Shooting Workflow
+      description: Describe the real photographic workflow or friction point this addresses.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work? Keep in mind Silvr's principles in PRODUCT.md and Material 3 Expressive grammar in DESIGN.md.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (optional)

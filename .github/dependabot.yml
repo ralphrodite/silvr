@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Note: third_party/negs Cargo dependencies track upstream negs (see third_party/negs/VENDORED.md)
+    # rather than independent Dependabot bumps, to avoid three-way merge conflicts on engine upgrades.

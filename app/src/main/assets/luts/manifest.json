@@ -1,0 +1,1702 @@
+[
+ {
+  "id": "fujifilm_c200",
+  "print": "fujifilm_crystal_archive_typeii",
+  "file": "fujifilm_c200.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Fujifilm C200",
+  "type": "negative",
+  "printName": "Fujifilm Crystal Archive Type II",
+  "use": "still",
+  "antihalation": "weak",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.08,
+    0.02,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.2642,
+    1.2642,
+    2.5284
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "fujifilm_pro_400h",
+  "print": "fujifilm_crystal_archive_typeii",
+  "file": "fujifilm_pro_400h.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Fujifilm Pro 400H",
+  "type": "negative",
+  "printName": "Fujifilm Crystal Archive Type II",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.2642,
+    1.2642,
+    2.5284
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "fujifilm_provia_100f",
+  "print": "kodak_supra_endura",
+  "file": "fujifilm_provia_100f.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Fujifilm Provia 100F",
+  "type": "positive",
+  "printName": "Scanned transparency",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    5.0568,
+    5.0568,
+    10.1136
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "fujifilm_velvia_100",
+  "print": "kodak_supra_endura",
+  "file": "fujifilm_velvia_100.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Fujifilm Velvia 100",
+  "type": "positive",
+  "printName": "Scanned transparency",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    5.0568,
+    5.0568,
+    10.1136
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "fujifilm_xtra_400",
+  "print": "fujifilm_crystal_archive_typeii",
+  "file": "fujifilm_xtra_400.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Fujifilm X-Tra 400",
+  "type": "negative",
+  "printName": "Fujifilm Crystal Archive Type II",
+  "use": "still",
+  "antihalation": "weak",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.08,
+    0.02,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.2642,
+    1.2642,
+    2.5284
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_ektachrome_100",
+  "print": "kodak_supra_endura",
+  "file": "kodak_ektachrome_100.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Ektachrome 100",
+  "type": "positive",
+  "printName": "Scanned transparency",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    5.0568,
+    5.0568,
+    10.1136
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_ektar_100",
+  "print": "kodak_portra_endura",
+  "file": "kodak_ektar_100.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Ektar 100",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.2642,
+    1.2642,
+    2.5284
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_gold_200",
+  "print": "kodak_portra_endura",
+  "file": "kodak_gold_200.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Gold 200",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "weak",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.08,
+    0.02,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.9753,
+    1.9753,
+    3.9506
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_kodachrome_64",
+  "print": "kodak_supra_endura",
+  "file": "kodak_kodachrome_64.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Kodachrome 64",
+  "type": "positive",
+  "printName": "Scanned transparency",
+  "use": "still",
+  "antihalation": "weak",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.08,
+    0.02,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    7.9012,
+    7.9012,
+    15.8025
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_portra_160",
+  "print": "kodak_portra_endura",
+  "file": "kodak_portra_160.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Portra 160",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    0.9679,
+    0.9679,
+    1.9358
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_portra_400",
+  "print": "kodak_portra_endura",
+  "file": "kodak_portra_400.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Portra 400",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    1.6,
+    1.6,
+    3.2
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_portra_800",
+  "print": "kodak_portra_endura",
+  "file": "kodak_portra_800.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Portra 800",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    2.8444,
+    2.8444,
+    5.6889
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_portra_800_push1",
+  "print": "kodak_portra_endura",
+  "file": "kodak_portra_800_push1.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Portra 800 (Push 1)",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    3.8716,
+    3.8716,
+    7.7432
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_portra_800_push2",
+  "print": "kodak_portra_endura",
+  "file": "kodak_portra_800_push2.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Portra 800 (Push 2)",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    6.4,
+    6.4,
+    12.8
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_ultramax_400",
+  "print": "kodak_portra_endura",
+  "file": "kodak_ultramax_400.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Ultramax 400",
+  "type": "negative",
+  "printName": "Kodak Professional Portra Endura",
+  "use": "still",
+  "antihalation": "weak",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.08,
+    0.02,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    65.0,
+    65.0,
+    65.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    2.8444,
+    2.8444,
+    5.6889
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_verita_200d",
+  "print": "kodak_2383",
+  "file": "kodak_verita_200d.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Verita 200D",
+  "type": "negative",
+  "printName": "Kodak Vision 2383",
+  "use": "cine",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    50.0,
+    50.0,
+    50.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    2.8444,
+    5.0568,
+    7.9012
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_vision3_200t",
+  "print": "kodak_2383",
+  "file": "kodak_vision3_200t.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Vision3 200T",
+  "type": "negative",
+  "printName": "Kodak Vision 2383",
+  "use": "cine",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    50.0,
+    50.0,
+    50.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    3.8716,
+    5.0568,
+    22.8346
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.97,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_vision3_250d",
+  "print": "kodak_2383",
+  "file": "kodak_vision3_250d.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Vision3 250D",
+  "type": "negative",
+  "printName": "Kodak Vision 2383",
+  "use": "cine",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    50.0,
+    50.0,
+    50.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    7.9012,
+    9.5605,
+    25.6
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.94,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_vision3_500t",
+  "print": "kodak_2383",
+  "file": "kodak_vision3_500t.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Vision3 500T",
+  "type": "negative",
+  "printName": "Kodak Vision 2383",
+  "use": "cine",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    50.0,
+    50.0,
+    50.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    6.4,
+    13.3531,
+    71.1111
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.93,
+    0.97,
+    0.99
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ },
+ {
+  "id": "kodak_vision3_50d",
+  "print": "kodak_2383",
+  "file": "kodak_vision3_50d.png",
+  "size": 33,
+  "cols": 6,
+  "stopsAboveMidgray": 4.0,
+  "negs": "0.13.0",
+  "name": "Kodak Vision3 50D",
+  "type": "negative",
+  "printName": "Kodak Vision 2383",
+  "use": "cine",
+  "antihalation": "strong",
+  "filmFormatMm": 35.0,
+  "halation": {
+   "active": true,
+   "scatter_amount": 1.0,
+   "scatter_spatial_scale": 1.0,
+   "halation_amount": 1.0,
+   "halation_spatial_scale": 1.0,
+   "scatter_core_um": [
+    2.2,
+    2.0,
+    1.6
+   ],
+   "scatter_tail_um": [
+    9.3,
+    9.7,
+    9.1
+   ],
+   "scatter_tail_weight": [
+    0.78,
+    0.65,
+    0.67
+   ],
+   "boost_ev": 0.0,
+   "boost_range": 0.3,
+   "protect_ev": 4.0,
+   "halation_strength": [
+    0.015,
+    0.005,
+    0.0
+   ],
+   "halation_first_sigma_um": [
+    50.0,
+    50.0,
+    50.0
+   ],
+   "halation_n_bounces": 3,
+   "halation_bounce_decay": 0.5,
+   "halation_renormalize": true
+  },
+  "grain": {
+   "active": true,
+   "sublayers_active": true,
+   "particle_area_um2": 0.2,
+   "particle_scale": [
+    3.8716,
+    3.8716,
+    11.3778
+   ],
+   "particle_scale_layers": [
+    2.0,
+    1.0,
+    0.5
+   ],
+   "density_min": [
+    0.03,
+    0.03,
+    0.03
+   ],
+   "uniformity": [
+    0.97,
+    0.95,
+    0.97
+   ],
+   "blur": 0.65,
+   "blur_dye_clouds_um": 1.0,
+   "micro_structure": [
+    0.2,
+    30
+   ],
+   "n_sub_layers": 1
+  }
+ }
+]

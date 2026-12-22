@@ -1,0 +1,21 @@
+# Keep text files normalized to LF across all platforms.
+* text=auto eol=lf
+
+# Windows scripts use CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets: never modify line endings.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.dng binary
+*.ttf binary
+*.otf binary
+*.icc binary
+*.npy binary
+*.jar binary
+*.so binary
+*.wav binary

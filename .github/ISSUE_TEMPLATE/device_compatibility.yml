@@ -1,0 +1,45 @@
+name: Device Compatibility Report
+description: Share how Silvr performs on your Android phone (Camera2 RAW + Vulkan)
+title: "[Device]: "
+labels: ["device-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Camera2 RAW metadata, dual-illuminant matrices, and Vulkan drivers vary significantly
+        across Android devices. Your report helps improve compatibility for everyone.
+
+  - type: input
+    id: device
+    attributes:
+      label: Device Model
+      placeholder: "e.g., Pixel 8, Galaxy S24, OnePlus 12, Nothing Phone (2)"
+    validations:
+      required: true
+
+  - type: input
+    id: soc
+    attributes:
+      label: SoC / GPU & Android Version
+      placeholder: "e.g., Snapdragon 8 Gen 3 (Adreno 750), Android 15"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: matrix
+    attributes:
+      label: What works on this device?
+      options:
+        - label: Live viewfinder (3D film LUT, focus peaking, histogram)
+        - label: Single RAW capture + negs development
+        - label: RAW HDR burst merge
+        - label: Night mode / handheld long exposure
+        - label: RAW video capture + background MP4 development
+        - label: Darkroom Editor (film switching, adjustments, export)
+        - label: Front camera capture
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Issues, Quirks, or Performance Notes
+      description: Note colour cast, exposure mismatch, Vulkan errors, develop timing, or Camera2 capability details (`dumpsys media.camera`).
