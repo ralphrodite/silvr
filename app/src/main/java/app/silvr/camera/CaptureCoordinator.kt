@@ -71,8 +71,10 @@ internal fun burstSlots(
     maxIso: Int,
     wantJpeg: Boolean,
     mirror: Boolean,
+    minExposureNs: Long = CameraController.MIN_EXPOSURE_NS,
+    maxExposureNs: Long = 0L,
 ): List<CaptureSlot> = plan.mapIndexed { index, (ev, name) ->
-    val (time, iso) = CameraController.bracketExposure(t0, iso0, ev, minIso, maxIso)
+    val (time, iso) = CameraController.bracketExposure(t0, iso0, ev, minIso, maxIso, minExposureNs, maxExposureNs)
     val first = index == 0
     val rawTarget = if (first) shot.raw else File(shot.dir, "$name.dng")
     val jpeg = first && wantJpeg
@@ -165,7 +167,7 @@ internal class CaptureCoordinator<I : Any, R : Any>(
     }
 
     suspend fun awaitPendingWrites(timeoutMs: Long = 2_000L) {
-        val active = ownWrites.toList()
+        val active = ArrayList(ownWrites)
         if (active.isEmpty()) return
         withTimeoutOrNull(timeoutMs) { active.forEach { it.await() } }
     }

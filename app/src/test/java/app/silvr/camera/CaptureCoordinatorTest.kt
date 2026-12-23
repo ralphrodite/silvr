@@ -400,6 +400,20 @@ class CaptureCoordinatorTest {
         assertTrue(awaitCapturesDone(inFlight, timeoutMs = 5_000L))
     }
 
+    @Test
+    fun awaitPendingWritesDoesNotThrowWhenLastWriteCompletesConcurrently() = runBlocking {
+        // Kotlin's Collection.toList() checks size == 1 and calls iterator().next(), which throws
+        // NoSuchElementException on a ConcurrentHashMap key set if the last element is removed in between.
+        repeat(200) {
+            val shot = camera.newShot()
+            val slot = singleShotSlot(shot, wantRaw = true, wantJpeg = false, mirror = false, timeNs = T0, iso = ISO0)
+            val capture = camera.coordinator(listOf(slot))
+            camera.play(capture, camera.events(listOf(slot)))
+            capture.awaitPendingWrites()
+            assertEquals(true, awaitDone(capture))
+        }
+    }
+
     private fun bracketSlots(shot: Shot, night: Boolean = false) = burstSlots(
         shot, CameraController.hdrBurstPlan(T0, ISO0, forceNightStack = night), T0, ISO0, MIN_ISO, MAX_ISO,
         wantJpeg = true, mirror = false,
@@ -409,7 +423,7 @@ class CaptureCoordinatorTest {
         runBlocking { withTimeoutOrNull(timeoutMs) { capture.done.await() } }
 
     private fun drainWrites() = runBlocking {
-        withTimeout(5_000L) { camera.pendingWrites.toList().forEach { it.await() } }
+        withTimeout(5_000L) { ArrayList(camera.pendingWrites).forEach { it.await() } }
     }
 
     private fun waitUntil(condition: () -> Boolean) {

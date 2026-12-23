@@ -255,25 +255,30 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
 /** Gaussian weights folded into bilinear tap pairs (up to 16 texels each side). */
 class GaussianKernel(val center: Float, val taps: Int, val offsets: FloatArray, val weights: FloatArray) {
     companion object {
-        private val cache = HashMap<Int, GaussianKernel>()
+        private val IDENTITY = GaussianKernel(1f, 0, FloatArray(8), FloatArray(8))
+        private val cache = java.util.concurrent.ConcurrentHashMap<Int, GaussianKernel>()
 
-        fun of(sigma: Float): GaussianKernel = cache.getOrPut((sigma * 100).toInt()) {
-            val radius = min(16, ceil(sigma * 3f).toInt().coerceAtLeast(1))
-            val w = FloatArray(radius + 1) { i -> exp(-(i * i) / (2f * sigma * sigma)) }
-            val norm = w[0] + 2f * (1..radius).sumOf { w[it].toDouble() }.toFloat()
-            val offsets = FloatArray(8)
-            val weights = FloatArray(8)
-            var taps = 0
-            var i = 1
-            while (i <= radius && taps < 8) {
-                val a = w[i] / norm
-                val b = if (i + 1 <= radius) w[i + 1] / norm else 0f
-                weights[taps] = a + b
-                offsets[taps] = if (a + b > 0f) (i * a + (i + 1) * b) / (a + b) else i.toFloat()
-                taps++
-                i += 2
+        fun of(sigma: Float): GaussianKernel {
+            if (!sigma.isFinite() || sigma <= 0f) return IDENTITY
+            val key = (sigma * 100f).toInt().coerceAtLeast(1)
+            return cache.computeIfAbsent(key) {
+                val radius = min(16, ceil(sigma * 3f).toInt().coerceAtLeast(1))
+                val w = FloatArray(radius + 1) { i -> exp(-(i * i) / (2f * sigma * sigma)) }
+                val norm = w[0] + 2f * (1..radius).sumOf { w[it].toDouble() }.toFloat()
+                val offsets = FloatArray(8)
+                val weights = FloatArray(8)
+                var taps = 0
+                var i = 1
+                while (i <= radius && taps < 8) {
+                    val a = w[i] / norm
+                    val b = if (i + 1 <= radius) w[i + 1] / norm else 0f
+                    weights[taps] = a + b
+                    offsets[taps] = if (a + b > 0f) (i * a + (i + 1) * b) / (a + b) else i.toFloat()
+                    taps++
+                    i += 2
+                }
+                GaussianKernel(w[0] / norm, taps, offsets, weights)
             }
-            GaussianKernel(w[0] / norm, taps, offsets, weights)
         }
     }
 }

@@ -87,13 +87,16 @@ class Developer(
             for (job in queue) {
                 val uri = try {
                     develop(job.shot, job.keepOriginal)
-                } catch (e: Exception) {
-                    Log.w(TAG, "develop ${job.shot.id} failed", e)
+                } catch (e: CancellationException) {
+                    _pending.update { (it - 1).coerceAtLeast(0) }
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "develop ${job.shot.id} failed", t)
                     tracker.cancel(job.shot.id)
-                    job.shot.update { it.copy(error = e.message ?: e.javaClass.simpleName) }
+                    job.shot.update { it.copy(error = t.message ?: t.javaClass.simpleName) }
                     null
                 }
-                _pending.update { it - 1 }
+                _pending.update { (it - 1).coerceAtLeast(0) }
                 withContext(Dispatchers.Main) { job.onDone(uri) }
             }
         }
@@ -431,8 +434,8 @@ class Developer(
                 }
             }
 
-            /** Merges (natively, once), then renders the recipe's source: raw.dng, or camera.jpg if the recipe asks. */
-            suspend fun runPipeline() = engine.session.withLock {
+            /** Merges (natively, once), then renders the recipe's source: raw.dng, or camera.jpg if the recipe asks. Must run under [engine.session]. */
+            suspend fun runPipeline() {
                 if (useNativeMerge && !nativeMergeTried) mergeNatively()
                 val cachedBaseline = currentInfo.baselineExposureEv
                 baselineEv = if (shot.hasRaw) {
@@ -454,12 +457,18 @@ class Developer(
                 renderAndSave(usedSource)
             }
 
-            /** [block], and once more after restarting the engine if it failed (crashed, or killed for memory). */
-            suspend fun withEngineRetry(block: suspend () -> Unit) {
+            /**
+             * [block] under the engine's lock, and once more after restarting the engine if it
+             * stopped (crashed, or killed for memory). Holding the lock across the restart ensures
+             * a concurrent clip develop or editor render cannot start a fresh engine that we then
+             * kill; an error the engine answered with propagates without a needless restart.
+             */
+            suspend fun withEngineRetry(block: suspend () -> Unit) = engine.session.withLock {
                 try {
                     block()
                 } catch (e: app.silvr.engine.EngineException) {
-                    Log.w(TAG, "${shot.id}: engine failed on ${usedSource.name}, restarting and retrying", e)
+                    if (!e.stopped) throw e
+                    Log.w(TAG, "${shot.id}: engine stopped on ${usedSource.name}, restarting and retrying", e)
                     engine.stop()
                     output.delete()
                     block()
@@ -477,11 +486,9 @@ class Developer(
                 output.delete()
                 try {
                     withEngineRetry {
-                        engine.session.withLock {
-                            usedSource = shot.cameraJpeg
-                            prepared = System.nanoTime()
-                            renderAndSave(shot.cameraJpeg)
-                        }
+                        usedSource = shot.cameraJpeg
+                        prepared = System.nanoTime()
+                        renderAndSave(shot.cameraJpeg)
                     }
                 } catch (e2: Exception) {
                     // Keep what broke the RAW path with the shot's error, not only the JPEG's.

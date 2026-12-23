@@ -36,4 +36,17 @@ class CameraColorTest {
         val developed = apply(rgb, camera)
         for (c in 0 until 3) assertEquals(developed[c], corrected[c], 1e-4f)
     }
+
+    @Test
+    fun degenerateMatricesAndNonFiniteGainsNeverProduceNaN() {
+        val zeroCal = IlluminantCalibration(2856f, FloatArray(9), 6504f, FloatArray(9))
+        val gains = zeroCal.gains(5500)
+        assertArrayEquals(floatArrayOf(1f, 1f, 1f), gains, 1e-6f)
+
+        val validCal = IlluminantCalibration(2856f, sensor, 6504f, sensor)
+        org.junit.Assert.assertNull(validCal.estimateKelvinAndTint(Float.NaN, 1f, 1f))
+        org.junit.Assert.assertNull(validCal.estimateKelvinAndTint(Float.POSITIVE_INFINITY, 1f, 1f))
+        org.junit.Assert.assertNull(validCal.estimateKelvinAndTint(1f, Float.POSITIVE_INFINITY, 1f))
+        org.junit.Assert.assertNull(CameraColor.invert(FloatArray(9) { Float.NaN }))
+    }
 }

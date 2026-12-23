@@ -61,6 +61,46 @@ class RawBinTest {
     }
 
     @Test
+    fun pack10ClampsHotPixelsInsteadOfWrappingToBlack() {
+        val packed = ByteArray(5)
+        val back = ShortArray(4)
+        RawBin.pack10(shortArrayOf(1024, 4095, 0, 1023), 4, packed, 0)
+        RawBin.unpack10(packed, 0, 4, back)
+        assertArrayEquals(shortArrayOf(1023, 1023, 0, 1023), back)
+    }
+
+    @Test
+    fun higherBitDepthSensorsScaleCleanlyInto10Bit() {
+        assertEquals(0, RawBin.shiftTo10Bit(1023))
+        assertEquals(2, RawBin.shiftTo10Bit(4095))
+        assertEquals(4, RawBin.shiftTo10Bit(16383))
+        assertEquals(6, RawBin.shiftTo10Bit(65535))
+        assertEquals(64, RawBin.scaleTo10Bit(256, 2))
+        assertEquals(1023, RawBin.scaleTo10Bit(4095, 2))
+        assertEquals(1000, RawBin.scaleTo10Bit(4000, 2))
+
+        // 12-bit sensor (shift = 2): 4 pixels of 256 (black) average to 64; 4 pixels of 4095 clamp to 1023.
+        val r0 = shortArrayOf(256, 4095, 256, 4095, 2000, 1000, 2000, 1000)
+        val r1 = shortArrayOf(400, 800, 400, 800, 4095, 0, 4095, 0)
+        val out0 = ShortArray(4)
+        val out1 = ShortArray(4)
+        RawBin.binRows(r0, r1, r0, r1, 8, out0, out1, shift = 2)
+        assertArrayEquals(shortArrayOf(64, 1023, 500, 250), out0)
+        assertArrayEquals(shortArrayOf(100, 200, 1023, 0), out1)
+    }
+
+    @Test
+    fun binnedDimensionsAlignTo10BitGroupsAndCfaPhase() {
+        assertEquals(2048, RawBin.binnedWidth(4096))
+        assertEquals(1536, RawBin.binnedHeight(3072))
+        // Non-multiple-of-8 width / non-multiple-of-4 height trims at most 6 cols / 2 rows.
+        assertEquals(2044, RawBin.binnedWidth(4092))
+        assertEquals(1534, RawBin.binnedHeight(3070))
+        assertEquals(0, RawBin.binnedWidth(4092) % 4)
+        assertEquals(0, RawBin.binnedHeight(3070) % 2)
+    }
+
+    @Test
     fun theClipHeaderRoundTrips() {
         val colour = RawClip.Colour(
             colorMatrix1 = IntArray(18) { if (it % 2 == 0) it * 37 - 200 else 1024 },

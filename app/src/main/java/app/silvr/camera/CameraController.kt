@@ -298,6 +298,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
     private val pendingWrites: MutableSet<CompletableDeferred<Unit>> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private var ois = false
     private var oisLogged = false
+    @Volatile private var manualSensorSupported = false
+    @Volatile private var zoomRatioSupported = false
     /** The bound camera's TONEMAP_AVAILABLE_TONE_MAP_MODES, for the one-time preview tone log. */
     private var toneModes: IntArray? = null
     /** How the preview asks for a plain sRGB tone curve on the bound camera ([PreviewTone]). */
@@ -306,15 +308,17 @@ class CameraController(private val context: Context, private val renderer: Viewf
     @Volatile private var srgbTonemap: TonemapCurve? = null
     /** A `debug.*` property set from adb, or null when unset (debug.* properties can't be set by apps). */
     private fun debugProperty(name: String): String? = runCatching {
-        Runtime.getRuntime().exec(arrayOf("getprop", name)).inputStream.bufferedReader().readText().trim()
+        val proc = Runtime.getRuntime().exec(arrayOf("getprop", name))
+        try {
+            proc.inputStream.bufferedReader().use { it.readText().trim() }
+        } finally {
+            runCatching { proc.waitFor(200, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            proc.destroy()
+        }
     }.getOrNull()?.ifEmpty { null }
 
     /** `debug.silvr.preview_tone`, read once per camera screen (see [PreviewTone.override]). */
-    private val previewToneProperty: String? by lazy {
-        runCatching {
-            Runtime.getRuntime().exec(arrayOf("getprop", "debug.silvr.preview_tone")).inputStream.bufferedReader().readText().trim()
-        }.getOrNull()?.ifEmpty { null }
-    }
+    private val previewToneProperty: String? by lazy { debugProperty("debug.silvr.preview_tone") }
     @Volatile private var meteredExposureNs = 0L
     @Volatile private var meteredIso = 0
     @Volatile private var latestAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE
@@ -433,7 +437,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
     /** The speed shutter priority holds for the next still, within the camera's range, or null. */
     private fun activeShutterNs(): Long? {
         val ns = shutterPriorityNs ?: return null
-        if (videoModeActive || (hasFlashUnit && !front && flash != FlashMode.Off)) return null
+        if (!manualSensorSupported || videoModeActive || (hasFlashUnit && !front && flash != FlashMode.Off)) return null
         return if (maxExposureNs > 0L) ns.coerceIn(minExposureNs, maxExposureNs) else ns
     }
 
@@ -556,12 +560,30 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 return
             }
 
-            val camId = selectCameraId(effectiveFront) ?: error("No ${if (effectiveFront) "front" else "back"} camera found")
-            val chars = manager.getCameraCharacteristics(camId)
+            val camId = selectCameraId(effectiveFront)
+            if (camId == null) {
+                Log.w(TAG, "No ${if (effectiveFront) "front" else "back"} camera found")
+                _ui.value = _ui.value.copy(ready = false)
+                return
+            }
+            val chars = runCatching { manager.getCameraCharacteristics(camId) }
+                .onFailure { Log.w(TAG, "Failed to read characteristics for camera $camId", it) }
+                .getOrNull()
+            if (chars == null) {
+                _ui.value = _ui.value.copy(ready = false)
+                return
+            }
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?: error("Camera $camId has no stream configuration map")
+            if (streamMap == null) {
+                Log.w(TAG, "Camera $camId has no stream configuration map")
+                _ui.value = _ui.value.copy(ready = false)
+                return
+            }
 
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+            val manualSensor = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
+                (aeModes == null || CameraMetadata.CONTROL_AE_MODE_OFF in aeModes)
             val rawSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps
             val rawSizes = if (rawSupported) streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
             val canRaw = rawSupported && rawSizes.isNotEmpty()
@@ -578,8 +600,16 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     ?: null.also { Log.w(TAG, "video test: camera $camId has no ${v.mode.streamWidth}x${v.mode.height} stream") }
             }
             val previewSize = videoSize ?: pickPreviewSize(pSizes)
+            // Read adb debug properties off the main thread so bind() never blocks UI rendering.
+            val (previewHdrProp, hlgGainProp, previewToneProp) = withContext(Dispatchers.IO) {
+                Triple(
+                    if (video == null) debugProperty("debug.silvr.preview_hdr") else null,
+                    debugProperty("debug.silvr.hlg_gain"),
+                    previewToneProperty,
+                )
+            }
             // HLG10 viewfinder source: the video test's own flag, or debug.silvr.preview_hdr for stills.
-            val hlgAsked = if (video != null) video.hdr else PreviewHdr.parse(debugProperty("debug.silvr.preview_hdr"))
+            val hlgAsked = if (video != null) video.hdr else PreviewHdr.parse(previewHdrProp)
             val tenBit = Build.VERSION.SDK_INT >= 33 &&
                 CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in caps
             if (hlgAsked != null && !tenBit) Log.w(TAG, "preview hdr: camera $camId has no 10-bit output; staying sRGB")
@@ -702,6 +732,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             videoModeActive = videoMode
             rawActive = actualRaw
             rawOnly = actualRawOnly
+            manualSensorSupported = manualSensor
             sensorOrientation = sOrient
             activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
@@ -718,7 +749,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
             oisLogged = false
             toneModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
-            previewTone = PreviewTone.override(previewToneProperty) ?: PreviewTone.choose(toneModes)
+            previewTone = PreviewTone.override(previewToneProp) ?: PreviewTone.choose(toneModes)
             srgbTonemap = when (previewTone) {
                 PreviewTone.Mode.ContrastCurveSrgb -> {
                     val curve = PreviewTone.srgbCurve(PreviewTone.curvePoints(chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)))
@@ -739,6 +770,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
             // camera screen would save that 0 as the locked EV.
             evIndex = (keepEv / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
 
+            zoomRatioSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
             val zoomPair = if (videoMode) 1f to 1f else readZoomRange(chars)
             minZoom = zoomPair.first
             maxZoom = zoomPair.second
@@ -762,7 +795,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             calibration = runCatching { readCalibration(chars) }.getOrNull()
             lastCcm = null
             renderer.cameraColor = CameraColor.IDENTITY
-            renderer.hlgGain = PreviewHdr.gain(debugProperty("debug.silvr.hlg_gain")) ?: app.silvr.film.Hlg.referenceWhiteGain.toFloat()
+            renderer.hlgGain = PreviewHdr.gain(hlgGainProp) ?: app.silvr.film.Hlg.referenceWhiteGain.toFloat()
             renderer.sourceHlg = if (previewStream.hlg) hlg else null
             when {
                 previewStream.hlg -> Log.i(TAG, "preview hdr: HLG10 stream, read through ${hlg}, gain ${renderer.hlgGain}")
@@ -773,8 +806,11 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
             var hasBack = false
             var hasFrontCam = false
-            for (id in manager.cameraIdList) {
-                when (manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)) {
+            for (id in runCatching { manager.cameraIdList }.getOrDefault(emptyArray())) {
+                val facing = runCatching {
+                    manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
+                }.getOrNull()
+                when (facing) {
                     CameraCharacteristics.LENS_FACING_BACK -> hasBack = true
                     CameraCharacteristics.LENS_FACING_FRONT -> hasFrontCam = true
                 }
@@ -788,7 +824,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             Log.i(
                 TAG,
                 "bound Camera2 id=$camId (${if (effectiveFront) "front" else "back"}, videoMode=$videoMode): " +
-                    "RAW=$actualRaw (rawOnly=$actualRawOnly, ${rawSize?.width ?: 0}x${rawSize?.height ?: 0}, " +
+                    "RAW=$actualRaw (rawOnly=$actualRawOnly, manual=$manualSensor, ${rawSize?.width ?: 0}x${rawSize?.height ?: 0}, " +
                     "shortest frame ${shortestRawFrameNs / 1000} µs), " +
                     "preview=${previewSize.width}x${previewSize.height} (${previewStream.describe()}), zoom=$minZoom-$maxZoom",
             )
@@ -807,7 +843,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 ev = evIndex * evStep,
                 filmEv = filmEvFor(evStep),
                 raw = actualRaw,
-                hdr = actualRawOnly,
+                hdr = actualRawOnly && manualSensor,
                 minIso = minIso,
                 maxIso = maxHdrIso,
                 minExposureNs = minExposureNs,
@@ -899,7 +935,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             } else if (raw != null || jpeg != null) {
                 lifecycleScope.launch {
                     withContext(NonCancellable) {
-                        withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { pendingWrites.toList().forEach { it.await() } }
+                        withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { ArrayList(pendingWrites).forEach { it.await() } }
                     }
                     closeOnCameraThread(null, null, raw, jpeg)
                 }
@@ -1223,17 +1259,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     return@withLock
                 }
                 val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-                if (white > 1023) {
-                    Log.w(TAG, "raw test: white level $white needs more than 10 bits; not recording")
-                    endVideoTestLocked(rebind = true)
-                    return@withLock
+                val bitShift = RawBin.shiftTo10Bit(white)
+                if (bitShift > 0) {
+                    Log.i(TAG, "raw test: scaling white level $white (>>$bitShift) into 10-bit clip")
                 }
                 val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
                 val black = IntArray(4) { i -> pattern?.getOffsetForIndex(i % 2, i / 2) ?: 64 }
                 val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
                 val dir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "raw-test").apply { mkdirs() }
-                val needed = RawBin.packedBytes(reader.width / 2 * (reader.height / 2)).toLong() * fps * seconds
+                val binnedW = RawBin.binnedWidth(reader.width)
+                val binnedH = RawBin.binnedHeight(reader.height)
+                val needed = RawBin.packedBytes(binnedW * binnedH).toLong() * fps * seconds
                 val free = StorageMonitor.availableBytes(dir)
                 if (free < 2 * needed) {
                     Log.w(TAG, "raw test: ${free / 1_000_000} MB free, needs twice ${needed / 1_000_000} MB; not recording")
@@ -1419,14 +1456,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
                         return@withLock
                     }
                     val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-                    if (white > 1023) {
-                        Log.w(TAG, "video capture: white level $white needs more than 10 bits")
+                    val bitShift = RawBin.shiftTo10Bit(white)
+                    if (bitShift > 0) {
+                        Log.i(TAG, "video capture: scaling sensor white level $white (>>$bitShift) into 10-bit clip")
+                    }
+                    val binnedW = RawBin.binnedWidth(reader.width)
+                    val binnedH = RawBin.binnedHeight(reader.height)
+                    if (binnedW < 4 || binnedH < 2) {
+                        Log.w(TAG, "video capture: RAW size ${reader.width}x${reader.height} is too small to bin")
                         restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
-                    val binnedW = reader.width / 2
-                    val binnedH = reader.height / 2
                     val snapRotation = targetRotation
                     val recordedDeviceRotation = fromSurfaceRotation(snapRotation)
                     val rawOrient = exifOrientationFor(captureOrientationDegrees(snapRotation))
@@ -1439,74 +1480,108 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     val orientedH = if (rotated90) binnedW else binnedH
                     val (outW, outH) = aspect.outputSize(orientedW, orientedH)
                     val bitrateBps = VideoStocks.bitrateFor(outW, outH, fps)
-                    val avail = StorageMonitor.availableBytes(shot.dir)
-                    val pendingBytes = runCatching { pendingClipBytes() }.getOrDefault(0L)
-                    if (StorageMonitor.shouldAutoStop(avail, 0L, bitrateBps, recordAudio, pendingBytes)) {
-                        Log.w(TAG, "video capture: free space ${avail / 1_000_000} MB is at or below reserve")
-                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
-                        _videoRecording.value = VideoRecordingState.Idle
-                        return@withLock
-                    }
-
                     val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
                     val black = IntArray(4) { i -> pattern?.getOffsetForIndex(i % 2, i / 2) ?: 64 }
                     val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
                     val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
                     val timebase = AudioSync.timebaseForCameraTimestampSource(tsSource)
-
-                    val audioRecorder = if (recordAudio) {
-                        AudioClipRecorder(context, File(shot.dir, "audio.pcm"), timebase).takeIf { it.start() }
-                    } else {
-                        null
-                    }
-                    val hasAudio = audioRecorder != null
+                    val clipColourData = clipColour(chars, orientationOverride = effectiveOrient)
                     val rawFile = File(shot.dir, "raw.slvraw")
-                    val recorder = runCatching {
-                        RawRecorder(
-                            context = context,
-                            file = rawFile,
-                            width = reader.width,
-                            height = reader.height,
-                            fps = fps,
-                            cfa = cfa,
-                            black = black,
-                            white = white,
-                            isoCeiling = advertisedMaxIso,
-                            colour = clipColour(chars, orientationOverride = effectiveOrient),
-                            label = shot.id,
-                            mp4BitrateBps = bitrateBps,
-                            includeAudio = hasAudio,
-                            pendingMp4Bytes = pendingClipBytes,
-                            onProgress = { p ->
-                                if (activeVideoRecording?.shot?.id == shot.id) {
-                                    _videoRecording.value = VideoRecordingState.Recording(
-                                        shotId = shot.id,
-                                        elapsedMs = p.elapsedMs,
-                                        framesWritten = p.framesWritten,
-                                        bytesWritten = p.bytesWritten,
-                                        remainingSeconds = p.remainingSeconds,
-                                        lowStorage = p.lowStorage,
-                                        criticalStorage = p.criticalStorage,
-                                        hasAudio = hasAudio,
-                                        fps = fps,
-                                        deviceRotationDegrees = recordedDeviceRotation,
-                                    )
-                                }
-                            },
-                            onLowStorageStop = { stopVideoRecording("storage reserve reached") },
-                        )
-                    }.onFailure {
-                        Log.w(TAG, "video capture: RawRecorder setup failed", it)
-                        runCatching { audioRecorder?.stop() }
-                    }.getOrNull()
+                    val audioFile = File(shot.dir, "audio.pcm")
+
+                    class SetupResult(
+                        val avail: Long,
+                        val pendingBytes: Long,
+                        val recorder: RawRecorder?,
+                        val audioRecorder: AudioClipRecorder?,
+                        val lowSpace: Boolean,
+                    )
+
+                    val setup = withContext(Dispatchers.IO) {
+                        val avail = StorageMonitor.availableBytes(shot.dir)
+                        val pendingBytes = runCatching { pendingClipBytes() }.getOrDefault(0L)
+                        if (StorageMonitor.shouldAutoStop(avail, 0L, bitrateBps, recordAudio, pendingBytes)) {
+                            return@withContext SetupResult(avail, pendingBytes, null, null, lowSpace = true)
+                        }
+                        val audioRecorder = if (recordAudio) {
+                            AudioClipRecorder(context, audioFile, timebase).takeIf { it.start() }
+                        } else {
+                            null
+                        }
+                        val hasAudio = audioRecorder != null
+                        val recorder = runCatching {
+                            RawRecorder(
+                                context = context,
+                                file = rawFile,
+                                width = reader.width,
+                                height = reader.height,
+                                fps = fps,
+                                cfa = cfa,
+                                black = black,
+                                white = white,
+                                isoCeiling = advertisedMaxIso,
+                                colour = clipColourData,
+                                label = shot.id,
+                                mp4BitrateBps = bitrateBps,
+                                includeAudio = hasAudio,
+                                pendingMp4Bytes = pendingClipBytes,
+                                onProgress = { p ->
+                                    _videoRecording.update { cur ->
+                                        if (cur is VideoRecordingState.Recording && cur.shotId == shot.id) {
+                                            cur.copy(
+                                                elapsedMs = p.elapsedMs,
+                                                framesWritten = p.framesWritten,
+                                                bytesWritten = p.bytesWritten,
+                                                remainingSeconds = p.remainingSeconds,
+                                                lowStorage = p.lowStorage,
+                                                criticalStorage = p.criticalStorage,
+                                            )
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                },
+                                onLowStorageStop = { stopVideoRecording("storage reserve reached") },
+                            )
+                        }.onFailure {
+                            Log.w(TAG, "video capture: RawRecorder setup failed", it)
+                            runCatching { audioRecorder?.stop() }
+                            runCatching { audioFile.delete() }
+                        }.getOrNull()
+                        SetupResult(avail, pendingBytes, recorder, if (recorder != null) audioRecorder else null, lowSpace = false)
+                    }
+
+                    if (setup.lowSpace) {
+                        Log.w(TAG, "video capture: free space ${setup.avail / 1_000_000} MB is at or below reserve")
+                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
+                        _videoRecording.value = VideoRecordingState.Idle
+                        return@withLock
+                    }
+                    val recorder = setup.recorder
+                    val audioRecorder = setup.audioRecorder
                     if (recorder == null) {
                         restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
+                    if (stopRequests.value != stopsAtCall || captureSession == null || cameraDevice == null || rawReader !== reader) {
+                        Log.i(TAG, "video capture: aborted during setup (stopped=${stopRequests.value != stopsAtCall}, cameraLost=${captureSession == null || cameraDevice == null})")
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { audioRecorder?.stop() }
+                            runCatching { recorder.finishWithResult() }
+                            runCatching { rawFile.delete() }
+                            runCatching { audioFile.delete() }
+                        }
+                        if (stopRequests.value != stopsAtCall) {
+                            restore?.let { restoreStillsCamera(it, stopRebinds) }
+                        }
+                        _videoRecording.value = VideoRecordingState.Idle
+                        return@withLock
+                    }
 
+                    val hasAudio = audioRecorder != null
                     val rawRate = StorageMonitor.bytesPerSecond(binnedW, binnedH, fps, hasAudio)
-                    val initialRem = StorageMonitor.remainingSeconds(avail, rawRate, 0L, bitrateBps, hasAudio, pendingBytes)
+                    val initialRem = StorageMonitor.remainingSeconds(setup.avail, rawRate, 0L, bitrateBps, hasAudio, setup.pendingBytes)
                     val session = ActiveVideoSession(
                         shot = shot,
                         fps = fps,
@@ -1636,8 +1711,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
         }
     }
 
-    /** API 30+ zooms with CONTROL_ZOOM_RATIO (3A regions then in post-zoom coordinates), API 29 with a crop region. */
-    private fun usesZoomRatio(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && maxZoom > minZoom
+    /** API 30+ zooms with CONTROL_ZOOM_RATIO when supported (3A regions then in post-zoom coordinates), else a crop region. */
+    private fun usesZoomRatio(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatioSupported && maxZoom > minZoom
 
     private fun applyZoom(builder: CaptureRequest.Builder) {
         if (usesZoomRatio()) {
@@ -1774,7 +1849,14 @@ class CameraController(private val context: Context, private val renderer: Viewf
         val array = activeArray ?: return
         val session = captureSession ?: return
         if (previewSurface == null) return
-        val (su, sv) = mapViewfinderToSensor(x, y, aspectPortrait, front)
+        val orient = ((sensorOrientation % 360) + 360) % 360
+        val sensorAspect = if (array.width() > 0 && array.height() > 0) {
+            if (orient == 90 || orient == 270) array.height().toFloat() / array.width().toFloat()
+            else array.width().toFloat() / array.height().toFloat()
+        } else {
+            SENSOR_PORTRAIT_ASPECT
+        }
+        val (su, sv) = mapViewfinderToSensor(x, y, aspectPortrait, front, sensorAspect, orient)
         // 3A regions are relative to the active array: (0, 0) is its top-left, whatever its offset on the sensor.
         val r = focusRegion(su, sv, 0, 0, array.width(), array.height(), currentZoom, usesZoomRatio())
         val rect = MeteringRectangle(r[0], r[1], r[2], r[3], 800)
@@ -1977,7 +2059,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
      * Whether RAW HDR can run now: RAW is bound and metered within manual ISO bounds, or shutter
      * priority holds a speed.
      */
-    val hdrReady: Boolean get() = rawActive && rawReader != null && meteredExposureNs > 0 &&
+    val hdrReady: Boolean get() = rawActive && manualSensorSupported && rawReader != null && meteredExposureNs > 0 &&
         // Shutter priority holds the ISO within range itself, and the film takes what it can't reach.
         (activeShutterNs() != null || meteredIso in 1..maxHdrIso)
 
@@ -2040,6 +2122,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 shot, plan, held?.timeNs ?: t0, held?.iso ?: iso0, minIso, maxHdrIso,
                 wantJpeg = !rawOnly && jpegReader != null,
                 mirror = front,
+                minExposureNs = if (minExposureNs > 0L) minExposureNs else MIN_EXPOSURE_NS,
+                maxExposureNs = maxExposureNs,
             )
             brackets += slots.drop(1).mapNotNull { it.rawTarget?.name }
             val requests = ArrayList<CaptureRequest>(slots.size)
@@ -2058,7 +2142,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, slot.timeNs)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, slot.iso)
-                if (held != null) applyFrameDuration(builder, slot.timeNs)
+                applyFrameDuration(builder, slot.timeNs)
                 if (lensShadingMapSupported) {
                     builder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 }
@@ -2350,7 +2434,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
         // A frame already being written holds its reader's Image, which closing the reader would
         // close under it: a photo taken just before leaving the app would be lost.
         withContext(NonCancellable) {
-            if (withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { pendingWrites.toList().forEach { it.await() } } == null) {
+            if (withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { ArrayList(pendingWrites).forEach { it.await() } } == null) {
                 Log.w(TAG, "frames still writing after $FRAME_WRITE_DRAIN_MS ms; closing the camera's readers anyway")
             }
         }
@@ -2375,17 +2459,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     private fun selectCameraId(front: Boolean): String? {
         val wantedFacing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        val ids = manager.cameraIdList.filter { id ->
+        val allIds = runCatching { manager.cameraIdList }.getOrNull() ?: return null
+        val ids = allIds.filter { id ->
             runCatching {
                 manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantedFacing
             }.getOrDefault(false)
         }
         if (ids.isEmpty()) return null
         if (front) return ids.first()
-        val withMinZoom = ids.map { id ->
-            val z = readZoomRange(manager.getCameraCharacteristics(id)).first
-            id to z
+        val withMinZoom = ids.mapNotNull { id ->
+            runCatching { id to readZoomRange(manager.getCameraCharacteristics(id)).first }.getOrNull()
         }
+        if (withMinZoom.isEmpty()) return ids.first()
         Log.i(TAG, "back cameras: " + withMinZoom.joinToString { "${it.first} (from ${it.second}×)" })
         return withMinZoom.minByOrNull { it.second }?.first
     }
@@ -2469,7 +2554,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
         private const val MAX_HANDHELD_NS = 66_666_667L
         /** A 30 fps preview frame: manual exposures longer than this set their own frame duration. */
         private const val PREVIEW_FRAME_NS = 33_333_333L
-        private const val MIN_EXPOSURE_NS = 60_000L
+        internal const val MIN_EXPOSURE_NS = 60_000L
         private const val MIN_ISO = 72
         private const val MAX_HDR_ISO = 6400
         /** How far the camera's grey moves before the viewfinder's Lab cast is worked out again. */
@@ -2703,6 +2788,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             aspectPortrait: Float = SENSOR_PORTRAIT_ASPECT,
             front: Boolean = false,
             sensorAspect: Float = SENSOR_PORTRAIT_ASPECT,
+            sensorOrientation: Int = if (front) 270 else 90,
         ): Pair<Float, Float> {
             val safeAspect = aspectPortrait.coerceAtLeast(0.1f)
             val safeSensor = sensorAspect.coerceAtLeast(0.1f)
@@ -2710,28 +2796,37 @@ class CameraController(private val context: Context, private val renderer: Viewf
             val sy = if (safeAspect < safeSensor) 1f else safeSensor / safeAspect
             val ux = (0.5f + (x.coerceIn(0f, 1f) - 0.5f) * sx).coerceIn(0f, 1f)
             val uy = (0.5f + (y.coerceIn(0f, 1f) - 0.5f) * sy).coerceIn(0f, 1f)
-            return if (front) {
-                (1f - uy) to (1f - ux)
-            } else {
-                uy to (1f - ux)
+            val mx = if (front) 1f - ux else ux
+            return when (((sensorOrientation % 360) + 360) % 360) {
+                0 -> mx to uy
+                180 -> (1f - mx) to (1f - uy)
+                270 -> (1f - uy) to mx
+                else -> uy to (1f - mx)
             }
         }
 
         /**
          * One bracket's (exposure ns, ISO): [ev] stops from the metered [t0] at [iso0], shutter
          * first up to a handheld limit, then ISO, kept within the bound camera's [minIso]..[maxHdrIso]
-         * (no defaults: a call without the camera's own bounds asked some sensors for ISOs they lack).
+         * and [minExposureNs]..[maxExposureNs] (no defaults for ISO: a call without the camera's own
+         * bounds asked some sensors for ISOs they lack).
          */
+        @JvmOverloads
         internal fun bracketExposure(
             t0: Long,
             iso0: Int,
             ev: Int,
             minIso: Int,
             maxHdrIso: Int,
+            minExposureNs: Long = MIN_EXPOSURE_NS,
+            maxExposureNs: Long = 0L,
         ): Pair<Long, Int> {
+            val effectiveMin = minExposureNs.coerceAtLeast(1L)
             val target = t0 * Math.pow(2.0, ev.toDouble())
-            val maxTime = maxOf(t0, MAX_HANDHELD_NS)
-            val time = target.roundToLong().coerceIn(MIN_EXPOSURE_NS, maxTime)
+            val handheldCap = maxOf(t0, MAX_HANDHELD_NS)
+            val maxTime = if (maxExposureNs > 0L) minOf(handheldCap, maxExposureNs).coerceAtLeast(effectiveMin)
+            else handheldCap.coerceAtLeast(effectiveMin)
+            val time = target.roundToLong().coerceIn(effectiveMin, maxTime)
             val iso = (iso0 * target / time).roundToInt().coerceIn(minIso, maxHdrIso)
             return time to iso
         }

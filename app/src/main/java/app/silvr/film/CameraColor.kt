@@ -48,7 +48,7 @@ object CameraColor {
     fun invert(m: FloatArray): FloatArray? {
         val a = m.map { it.toDouble() }
         val det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6])
-        if (kotlin.math.abs(det) < 1e-9) return null
+        if (!det.isFinite() || kotlin.math.abs(det) < 1e-9) return null
         val inv = doubleArrayOf(
             a[4] * a[8] - a[5] * a[7], a[2] * a[7] - a[1] * a[8], a[1] * a[5] - a[2] * a[4],
             a[5] * a[6] - a[3] * a[8], a[0] * a[8] - a[2] * a[6], a[2] * a[3] - a[0] * a[5],
@@ -85,14 +85,20 @@ class IlluminantCalibration(val t1: Float, val cm1: FloatArray, val t2: Float, v
         val xyz = floatArrayOf(x / y, 1f, (1f - x - y) / y)
         val cm = matrix(kelvin)
         val n = FloatArray(3) { r -> cm[r * 3] * xyz[0] + cm[r * 3 + 1] * xyz[1] + cm[r * 3 + 2] * xyz[2] }
-        return floatArrayOf((n[1] / n[0]).coerceIn(0.25f, 8f), 1f, (n[1] / n[2]).coerceIn(0.25f, 8f))
+        if ((0 until 3).any { !n[it].isFinite() || n[it] <= 1e-6f }) return floatArrayOf(1f, 1f, 1f)
+        val rGain = (n[1] / n[0]).takeIf { it.isFinite() }?.coerceIn(0.25f, 8f) ?: 1f
+        val bGain = (n[1] / n[2]).takeIf { it.isFinite() }?.coerceIn(0.25f, 8f) ?: 1f
+        return floatArrayOf(rGain, 1f, bGain)
     }
 
     fun estimateKelvinAndTint(rGain: Float, gGain: Float, bGain: Float): Pair<Int, Float>? {
-        if (rGain <= 0.05f || gGain <= 0.05f || bGain <= 0.05f) return null
+        if (!rGain.isFinite() || !gGain.isFinite() || !bGain.isFinite() ||
+            rGain <= 0.05f || gGain <= 0.05f || bGain <= 0.05f
+        ) return null
         val measR = rGain / gGain
         val measB = bGain / gGain
         val targetRatio = measB / measR
+        if (!targetRatio.isFinite()) return null
         var lo = 2200f
         var hi = 9500f
         repeat(16) {

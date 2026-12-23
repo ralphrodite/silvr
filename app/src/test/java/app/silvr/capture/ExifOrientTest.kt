@@ -121,6 +121,22 @@ class ExifOrientTest {
         assertArrayEquals(trailing, be.readBytes().copyOfRange(be.length().toInt() - trailing.size, be.length().toInt()))
     }
 
+    @Test
+    fun readDngFactsKeepsLongSideWithoutExposureOrCalibrationTags() {
+        // IFD0 with ImageWidth (4096) and ImageLength (3072) only — no exposure or ColorMatrix tags.
+        val buf = ByteBuffer.allocate(8 + 2 + 24).order(ByteOrder.LITTLE_ENDIAN)
+        putTiffHeader(buf, ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(2)
+        buf.putShort(0x0100.toShort()).putShort(4).putInt(1).putInt(4096)
+        buf.putShort(0x0101.toShort()).putShort(4).putInt(1).putInt(3072)
+        val file = temp.newFile("size_only.dng").apply { writeBytes(buf.array()) }
+
+        val facts = readDngFacts(file)
+        assertEquals(4096, facts?.longSide)
+        assertNull(facts?.color)
+        assertNull(readDngExposure(file))
+    }
+
     private fun writeBaselineTiff(
         name: String,
         order: ByteOrder,

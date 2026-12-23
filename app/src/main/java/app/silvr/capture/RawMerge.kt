@@ -1197,7 +1197,7 @@ object RawMerge {
             strip.asShortBuffer().put(pixels)
             FileOutputStream(file).use { out ->
                 out.write(head)
-                out.channel.write(strip)
+                while (strip.hasRemaining()) out.channel.write(strip)
                 out.write(tail)
             }
         }
@@ -1224,7 +1224,7 @@ object RawMerge {
             try {
                 FileOutputStream(temp).use { out ->
                     out.write(head)
-                    out.channel.write(strip)
+                    while (strip.hasRemaining()) out.channel.write(strip)
                     out.write(tail)
                 }
                 if (!temp.renameTo(file)) {
