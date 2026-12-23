@@ -1019,7 +1019,9 @@ impl WgpuBackend {
         // megapixel counts (within RAM).
         let adapter_info = adapter.get_info();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        if adapter_info.device_type == wgpu::DeviceType::Cpu
+            && std::env::var_os("SPEKTRAFILM_ALLOW_CPU_GPU").is_none()
+        {
             tracing::warn!(adapter = adapter_info.name, "software Vulkan adapter; using the CPU engine");
             return None;
         }
@@ -10177,6 +10179,12 @@ mod grain_tests {
             "max_buffer_size {} B, max_storage_buffer_binding_size {} B, 100 MP image {} B",
             limits.max_buffer_size, limits.max_storage_buffer_binding_size, bytes
         );
+        if std::env::var_os("SPEKTRAFILM_ALLOW_CPU_GPU").is_some()
+            && (limits.max_storage_buffer_binding_size as u64) < bytes
+        {
+            eprintln!("software Vulkan adapter caps storage bindings below 100 MP; skipping");
+            return;
+        }
         assert!(limits.max_buffer_size >= bytes);
         assert!(limits.max_storage_buffer_binding_size as u64 >= bytes);
     }
@@ -10807,5 +10815,108 @@ mod silvr_speed_tests {
             }
         }
     }
+}
 
+#[cfg(all(test, feature = "wgpu-backend"))]
+mod wgsl_validation_tests {
+    /// Parses and validates every `.wgsl` shader in `spektrafilm-shaders/wgsl`
+    /// with naga, verifies `WORKGROUP_SIZE` pipeline overrides at mobile caps
+    /// (128 for Mali, 256 for Adreno/baseline), checks `var<workgroup>` shared
+    /// memory stays within Vulkan's 16 KiB minimum, and verifies SPIR-V emission.
+    #[test]
+    fn all_wgsl_shaders_validate_with_mobile_overrides_and_limits() {
+        use std::borrow::Cow;
+        use wgpu::naga;
+
+        const MOBILE_MAX_WORKGROUP_STORAGE_BYTES: u32 = 16_384;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spektrafilm-shaders/wgsl");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read spektrafilm-shaders/wgsl")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wgsl"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "no .wgsl shaders found in {}", dir.display());
+
+        let mut validated = 0usize;
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "display_post.wgsl" {
+                continue;
+            }
+            let mut source = std::fs::read_to_string(&path).unwrap();
+            if matches!(name.as_str(), "display_rgba8.wgsl" | "display_present.wgsl") {
+                source.push_str(include_str!("../../spektrafilm-shaders/wgsl/display_post.wgsl"));
+            }
+
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{name}: WGSL parse failed:\n{}", e.emit_to_string(&source)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: naga validation failed:\n{}", e.emit_to_string(&source)));
+
+            // Check var<workgroup> shared memory against Vulkan's 16 KiB floor.
+            let mut layouter = naga::proc::Layouter::default();
+            layouter.update(module.to_ctx()).unwrap_or_else(|e| panic!("{name}: layout failed: {e:?}"));
+            let mut workgroup_bytes = 0u32;
+            for (_, var) in module.global_variables.iter() {
+                if var.space == naga::AddressSpace::WorkGroup {
+                    let layout = layouter[var.ty];
+                    let align = layout.alignment.round_up(workgroup_bytes);
+                    workgroup_bytes = align.checked_add(layout.size).expect("workgroup size overflow");
+                }
+            }
+            assert!(
+                workgroup_bytes <= MOBILE_MAX_WORKGROUP_STORAGE_BYTES,
+                "{name}: var<workgroup> uses {workgroup_bytes} B > mobile 16 KiB limit"
+            );
+
+            let has_wg_override = module
+                .overrides
+                .iter()
+                .any(|(_, ov)| ov.name.as_deref() == Some("WORKGROUP_SIZE"));
+
+            let override_sizes: &[Option<u32>] = if has_wg_override {
+                &[None, Some(128), Some(256)]
+            } else {
+                &[None]
+            };
+
+            for &wg_override in override_sizes {
+                let mut constants = naga::back::PipelineConstants::default();
+                if let Some(sz) = wg_override {
+                    constants.insert("WORKGROUP_SIZE".to_string(), f64::from(sz));
+                }
+                let (m, i) = if module.overrides.is_empty() {
+                    (Cow::Borrowed(&module), Cow::Borrowed(&info))
+                } else {
+                    naga::back::pipeline_constants::process_overrides(&module, &info, &constants)
+                        .unwrap_or_else(|e| panic!("{name} (WORKGROUP_SIZE={wg_override:?}): override failed: {e:?}"))
+                };
+
+                // Emit SPIR-V for every entry point (Vulkan / Android target).
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let spv_opts = naga::back::spv::Options::default();
+                    for ep in &m.entry_points {
+                        let pipe_opts = naga::back::spv::PipelineOptions {
+                            shader_stage: ep.stage,
+                            entry_point: ep.name.clone(),
+                        };
+                        let words = naga::back::spv::write_vec(&m, &i, &spv_opts, Some(&pipe_opts))
+                            .unwrap_or_else(|e| {
+                                panic!("{name} (ep={}, wg={wg_override:?}): SPIR-V emit failed: {e:?}", ep.name)
+                            });
+                        assert!(!words.is_empty(), "{name}: empty SPIR-V output");
+                    }
+                }
+                let _ = (&m, &i);
+            }
+            validated += 1;
+        }
+        assert!(validated >= 25, "expected at least 25 WGSL shaders, validated {validated}");
+    }
 }
