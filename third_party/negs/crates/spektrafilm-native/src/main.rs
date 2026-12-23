@@ -2601,13 +2601,17 @@ impl Session {
                 };
                 // The resolved size, not the crop: panning a crop, or any crop
                 // with the same working size, reuses the render.
-                let render_key = json!({
-                    "input": input, "source_generation": source_generation, "film": film,
-                    "paper": paper, "params": params, "limit_preview": limit_preview,
-                    "interactive_scale": interactive_scale, "working": size.working,
-                    "dimensions": dimensions, "repairs": repairs, "dodge_burn": dodge_burn,
+                let render_key = (retain || self.output.is_some()).then(|| {
+                    json!({
+                        "input": input, "source_generation": source_generation, "film": film,
+                        "paper": paper, "params": params, "limit_preview": limit_preview,
+                        "interactive_scale": interactive_scale, "working": size.working,
+                        "dimensions": dimensions, "repairs": repairs, "dodge_burn": dodge_burn,
+                    })
                 });
-                let reused = self.output.take().filter(|last| last.key == render_key);
+                let reused = render_key
+                    .as_ref()
+                    .and_then(|key| self.output.take().filter(|last| &last.key == key));
                 if let Some(last) = reused {
                     let (width, height) = match &preview_path {
                         Some(path) => write_preview_or_discard(&last.image, last.encoding, &post, path)?,
@@ -2803,7 +2807,7 @@ impl Session {
                 let t_chain = started.elapsed();
 
                 if let Some((width, height, rgba, used_backend)) = gpu_rgba8 {
-                    std::fs::write(preview_path.as_ref().unwrap(), &rgba)
+                    write_preview_in_place(preview_path.as_ref().unwrap(), &rgba)
                         .context("Writing preview buffer")?;
                     self.output = None;
                     let t_written = started.elapsed();
@@ -2878,7 +2882,7 @@ impl Session {
                 self.output = if retain {
                     Some(Rendered {
                         id: request.id,
-                        key: render_key,
+                        key: render_key.expect("render_key built whenever retain is true"),
                         response: response.clone(),
                         source: input,
                         film,
@@ -2967,6 +2971,20 @@ fn write_preview_or_discard(
     }
 }
 
+/// Overwrites a preview RGBA buffer in place without `O_TRUNC` so repeated
+/// clip frames reuse the existing inode and preallocated extents, truncating
+/// only if the buffer shrinks.
+fn write_preview_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).open(path)?;
+    let existing_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    file.write_all(bytes)?;
+    if existing_len > bytes.len() as u64 {
+        file.set_len(bytes.len() as u64)?;
+    }
+    Ok(())
+}
+
 /// Writes the preview for the app as raw RGBA, avoiding PNG compression on
 /// every slider edit. Save keeps the float output, independent of this proxy.
 /// The bytes are in `DisplaySpace::of(encoding)`.
@@ -2979,7 +2997,7 @@ fn write_display(
     let post = (!post.is_identity()).then(|| PostProcess::new(post, encoding.encoded, encoding.space.name));
     let (width, height, bytes) =
         display_rgba_with_post(image, DISPLAY_MAX_DIM, encoding, post.as_ref());
-    std::fs::write(path, bytes).context("Writing preview buffer")?;
+    write_preview_in_place(path, &bytes).context("Writing preview buffer")?;
     Ok((width, height))
 }
 
@@ -5753,6 +5771,43 @@ mod tests {
             assert_eq!(std::fs::read(&thumb_r).unwrap(), std::fs::read(&thumb_f).unwrap(), "Thumbnail {tag} mismatch");
         }
         check_render(&mut thumb_session, &mut req_id, "after_reduced_thumb_8000", "kodak_portra_400", "kodak_portra_endura", p_wb(wb_8000), None, true, vec![]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_preview_in_place_reuses_inode_and_handles_size_changes() {
+        let dir = std::env::temp_dir().join(format!("negs-inplace-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frame.rgba");
+
+        let first = vec![0x11u8; 4096];
+        write_preview_in_place(&path, &first).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        #[cfg(unix)]
+        let ino0 = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+
+        // Same-size overwrite (typical clip frame).
+        let second = vec![0x22u8; 4096];
+        write_preview_in_place(&path, &second).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()), ino0);
+
+        // Growing overwrite.
+        let bigger = vec![0x33u8; 8192];
+        write_preview_in_place(&path, &bigger).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bigger);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()), ino0);
+
+        // Shrinking overwrite must truncate trailing bytes cleanly.
+        let smaller = vec![0x44u8; 1024];
+        write_preview_in_place(&path, &smaller).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), smaller);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()), ino0);
 
         std::fs::remove_dir_all(dir).unwrap();
     }
