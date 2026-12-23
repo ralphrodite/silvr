@@ -49,14 +49,35 @@ pub(super) struct Vignette {
 }
 
 pub(super) fn read(src: &RawSource) -> Option<Profile> {
+    if !crate::raw::is_dng(src.buf()) {
+        return None;
+    }
     let bytes = read_opcode_list(src, OPCODE_LIST3)?;
     let opcodes = parse(&bytes)?;
     Some(Profile { source: Source::Dng, model: Model::Dng(opcodes) })
 }
 
-pub(crate) fn read_gain_maps(src: &RawSource) -> Option<GainMaps> {
-    let bytes = read_opcode_list(src, OPCODE_LIST2)?;
-    parse_gain_maps(&bytes)
+/// Reads both `OpcodeList3` (lens warp/vignette) and `OpcodeList2` (`GainMap`s)
+/// from `VirtualDngRawTags` in one decoder/IFD parse.
+pub(super) fn read_profile_and_gain_maps(src: &RawSource) -> (Option<Profile>, Option<GainMaps>) {
+    if !crate::raw::is_dng(src.buf()) {
+        return (None, None);
+    }
+    let Ok(decoder) = rawler::get_decoder(src) else {
+        return (None, None);
+    };
+    let Ok(Some(tags)) = decoder.ifd(WellKnownIFD::VirtualDngRawTags) else {
+        return (None, None);
+    };
+    let bytes_for = |tag: u16| match &tags.get_entry(tag)?.value {
+        Value::Undefined(b) | Value::Byte(b) => Some(b.as_slice()),
+        _ => None,
+    };
+    let profile = bytes_for(OPCODE_LIST3)
+        .and_then(parse)
+        .map(|opcodes| Profile { source: Source::Dng, model: Model::Dng(opcodes) });
+    let gain_maps = bytes_for(OPCODE_LIST2).and_then(parse_gain_maps);
+    (profile, gain_maps)
 }
 
 fn read_opcode_list(src: &RawSource, tag: u16) -> Option<Vec<u8>> {

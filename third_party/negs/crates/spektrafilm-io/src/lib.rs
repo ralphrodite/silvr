@@ -541,11 +541,16 @@ fn develop_unpacked(
     defer_wb: bool,
 ) -> Result<RawlerImage> {
     let decode_params = rawler::decoders::RawDecodeParams::default();
-    // Silvr: DNG OpcodeList2 GainMaps honour `lens_correction.enabled` and
-    // `keep_vignette`, then feed into upstream's pre-demosaic `highlights` +
-    // `gain_map` path so highlight clipping is detected pre-GainMap and maps
-    // are never applied twice.
-    let lens_gain_maps = if libraw.is_none() { lens::read_gain_maps_from(src) } else { None };
+    // Silvr: read DNG OpcodeList2 GainMaps and OpcodeList3/vendor lens profile
+    // in a single decoder/IFD pass. GainMaps honour `lens_correction.enabled`
+    // and `keep_vignette`, then feed into upstream's pre-demosaic `highlights`
+    // + `gain_map` path so clipping is detected pre-GainMap and maps are never
+    // applied twice.
+    let (profile, lens_gain_maps) = if libraw.is_none() {
+        lens::read_profile_and_gain_maps_from(src)
+    } else {
+        (None, None)
+    };
     let kept_falloff = (lens_correction.enabled && lens_correction.keep_vignette > 0)
         .then(|| lens_gain_maps.as_ref().map(|g| g.keeping_falloff(lens_correction.keep_vignette)))
         .flatten();
@@ -560,8 +565,6 @@ fn develop_unpacked(
     };
     let area = lens_area(&raw);
     // Lens corrections are defined in sensor coordinates: before orientation.
-    // Read profile beforehand so we know whether `lens::apply` will run after WB.
-    let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
     let will_apply_lens = lens_correction.enabled && profile.is_some();
     let (mut img, wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, defer_wb && !will_apply_lens)?;
     if will_apply_lens && let Some(profile) = &profile {
