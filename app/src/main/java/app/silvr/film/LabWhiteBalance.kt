@@ -72,7 +72,7 @@ object LabWhiteBalance {
         val neutral = DoubleArray(3) { n[it].toDouble() }
         var est = 5000.0.coerceIn(lo, hi)
         repeat(8) {
-            val inverse = inverse(matrixAt(cal, est)) ?: return@repeat
+            val inverse = inverse(matrixAt(cal, est)) ?: return null
             val next = mcCamy(mv(inverse, neutral)) ?: return null
             val settled = kotlin.math.abs(next - est) < 0.5
             est = next

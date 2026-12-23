@@ -130,6 +130,10 @@ class LabWhiteBalanceTest {
         assertNull(LabWhiteBalance.sceneKelvin(DngColor(floatArrayOf(Float.NaN, 1f, 0.5f), calibration)))
         assertNull(LabWhiteBalance.sceneKelvin(DngColor(floatArrayOf(0.5f, 1f), calibration)))
         assertNull(LabWhiteBalance.forNegative(DngColor(floatArrayOf(0f, 1f, 0.5f), calibration)))
+
+        val singular = IlluminantCalibration(2856f, FloatArray(9), 6504f, FloatArray(9))
+        assertNull(LabWhiteBalance.sceneKelvin(DngColor(floatArrayOf(0.5f, 1f, 0.6f), singular)))
+        assertNull(LabWhiteBalance.forNegative(DngColor(floatArrayOf(0.5f, 1f, 0.6f), singular)))
     }
 
     @Test

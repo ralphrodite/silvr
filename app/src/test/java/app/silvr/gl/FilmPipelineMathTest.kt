@@ -119,6 +119,11 @@ class FilmPipelineMathTest {
             }
             assertEquals("Kernel sum must equal 1 for sigma=$sigma", 1f, sum.toFloat(), 1e-5f)
         }
+        for (bad in floatArrayOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val kernel = GaussianKernel.of(bad)
+            assertEquals("Identity center for sigma=$bad", 1f, kernel.center, 1e-6f)
+            assertEquals("Zero taps for sigma=$bad", 0, kernel.taps)
+        }
     }
 
     @Test
