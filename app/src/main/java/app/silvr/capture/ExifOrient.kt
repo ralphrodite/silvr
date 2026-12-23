@@ -398,7 +398,7 @@ fun readDngSceneMetadata(file: File): DngSceneMetadata? = withTiffIfd0(file, "r"
     val longSide = if (subfileType == 1) null else cropLongSide ?: if (w != null && h != null) maxOf(w, h) else null
 
     val exposure = ShotExposure(expSec, iso, aperture)
-    if (expSec == null && iso == null && aperture == null && wbEst == null && color == null) null
+    if (expSec == null && iso == null && aperture == null && wbEst == null && color == null && longSide == null) null
     else DngSceneMetadata(exposure, wbEst?.first, wbEst?.second ?: 0f, color, longSide)
 }
 
