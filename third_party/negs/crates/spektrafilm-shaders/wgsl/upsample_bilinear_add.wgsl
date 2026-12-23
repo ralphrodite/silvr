@@ -15,6 +15,7 @@ struct Params {
     _pad0: u32,
     _pad1: u32,
     channel_scale: vec4<f32>, // .xyz used
+    post_scale: vec4<f32>,    // .xyz applied after add/store (1.0 = identity)
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -61,9 +62,12 @@ fn main(
     let out_base = idx * 3u;
     for (var c = 0u; c < 3u; c++) {
         let cs = params.channel_scale[c];
+        let ps = params.post_scale[c];
         if cs == 0.0 {
             if params.clear_first != 0u {
                 dst[out_base + c] = 0.0;
+            } else if ps != 1.0 {
+                dst[out_base + c] *= ps;
             }
             continue;
         }
@@ -72,10 +76,15 @@ fn main(
             + w01 * src[i01 + c]
             + w11 * src[i11 + c];
         let scaled = cs * s;
+        var v: f32;
         if params.clear_first != 0u {
-            dst[out_base + c] = scaled;
+            v = scaled;
         } else {
-            dst[out_base + c] += scaled;
+            v = dst[out_base + c] + scaled;
         }
+        if ps != 1.0 {
+            v *= ps;
+        }
+        dst[out_base + c] = v;
     }
 }

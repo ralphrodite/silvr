@@ -331,17 +331,15 @@ fn sample_binomial(n: f32, p: f32, rng: ptr<function, Rng>) -> f32 {
     if n <= 0.0 {
         return 0.0;
     }
-    if p <= 0.5 {
-        if p * n <= 30.0 {
-            return binomial_inversion(n, p, rng);
-        }
-        return binomial_btpe(n, p, rng);
+    let flip = p > 0.5;
+    let pp = select(p, 1.0 - p, flip);
+    var res: f32;
+    if pp * n <= 30.0 {
+        res = binomial_inversion(n, pp, rng);
+    } else {
+        res = binomial_btpe(n, pp, rng);
     }
-    let q = 1.0 - p;
-    if q * n <= 30.0 {
-        return n - binomial_inversion(n, q, rng);
-    }
-    return n - binomial_btpe(n, q, rng);
+    return select(res, n - res, flip);
 }
 
 // Upstream `fast_interp`: locate `x` on the total curve once per channel,

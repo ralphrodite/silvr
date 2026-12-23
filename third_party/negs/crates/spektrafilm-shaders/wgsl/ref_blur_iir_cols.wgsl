@@ -109,8 +109,12 @@ fn main(
         y = y + d;
         if params.vertical == 0u {
             mid[k] = y;
-        } else if params.accumulate != 0u {
+        } else if params.accumulate == 1u {
             output[k] += scale * y;
+        } else if params.accumulate == 2u {
+            output[k] = max(scale * y, 0.0);
+        } else if params.accumulate == 3u {
+            output[k] = (1.0 + scale) * output[k] - scale * y;
         } else {
             output[k] = scale * y;
         }

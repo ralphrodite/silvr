@@ -11,7 +11,7 @@
 struct Params {
     n_pixels: u32,
     scatter_amount: f32,
-    _pad0: u32,
+    core_from_result: u32, // 1: scatter_core was identity, use result[base + c] directly
     _pad1: u32,
     tail_weight: vec4<f32>, // .xyz used (per channel), .w padding
 }
@@ -36,9 +36,11 @@ fn main(
     let base = idx * 3u;
     let sa = params.scatter_amount;
     let atw = params.tail_weight.xyz;
+    let use_result = params.core_from_result != 0u;
     for (var c = 0u; c < 3u; c++) {
         let r = result[base + c];
-        let scattered = (1.0 - atw[c]) * core_buf[base + c] + atw[c] * tail_buf[base + c];
+        let core_v = select(core_buf[base + c], r, use_result);
+        let scattered = (1.0 - atw[c]) * core_v + atw[c] * tail_buf[base + c];
         result[base + c] = (1.0 - sa) * r + sa * scattered;
     }
 }

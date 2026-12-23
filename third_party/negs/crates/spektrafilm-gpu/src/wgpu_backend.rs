@@ -1595,9 +1595,8 @@ impl WgpuBackend {
         // before taking the pool: a render already too large to retain must
         // evict old sizes BEFORE allocating its buffers, not after its peak.
         let skip_print = p.scan_film || p.lab_scan.is_some();
-        let scratch_count = if (film_side
-            && (p.dir_couplers.is_some() || p.halation.is_some() || p.grain.is_some()))
-            || p.unsharp.is_some()
+        let scratch_count = if film_side
+            && (p.dir_couplers.is_some() || p.halation.is_some() || p.grain.is_some())
         {
             2
         } else if p.glare.is_some()
@@ -2226,10 +2225,8 @@ impl WgpuBackend {
         let sums_only = usm_sums_crop.is_some();
 
         // ── Unsharp mask state ───────────────────────────────────────────
-        // Last pass before readback. Blurs buf_b → buf_c (via buf_a mid),
-        // then combines: buf_b_out = (1+amount)*buf_b - amount*buf_c.
-        // Since the combine writes back to buf_b in-place we need to
-        // route via a temporary buffer to satisfy wgpu aliasing rules.
+        // Blurs buf_b → buf_a (rows) and folds `(1+amount)*buf_b - amount*blur`
+        // into the vertical pass in place on buf_b (Row #6b) — zero scratch buffers.
         let unsharp_state = p.unsharp.as_ref().filter(|_| !sums_only).map(|up| {
             build_unsharp_state(
                 &self.device,
@@ -2238,7 +2235,6 @@ impl WgpuBackend {
                 image.height,
                 &buf_a,
                 &buf_b,
-                &scratch,
                 self,
             )
         });
@@ -2595,10 +2591,9 @@ impl WgpuBackend {
                 cs.encode_passes(&mut encoder);
                 profiler.mark("chroma_denoise", &mut encoder);
             }
-            // 6d. Unsharp mask — last in-flight pass. Writes the final image
-            //     back to buf_b so the readback path below is unchanged.
+            // 6d. Unsharp mask — in place on buf_b (Row #6b).
             if let Some(us) = unsharp_state.as_ref() {
-                us.encode_passes(&mut encoder, n_pixels, &buf_b, img_bytes as u64);
+                us.encode_passes(&mut encoder);
                 profiler.mark("unsharp", &mut encoder);
             }
             // 6e. The sRGB encoding, unclipped, when the output is encoded. This
@@ -4662,9 +4657,8 @@ struct HalationState {
     scatter_reduced: Vec<ReducedBlurGroup>, // downsampled broad scatter tail components
     scatter_mix: DispatchJob,
     halation_blurs: Vec<RefBlur>,        // full-res fallback when small/narrow
-    halation_reduced: Option<ReducedBlurGroup>, // downsampled bounces + fused a_tot add
+    halation_reduced: Option<ReducedBlurGroup>, // downsampled bounces + fused a_tot add & renorm
     halation_final_add: Option<DispatchJob>,
-    halation_renormalize: Option<DispatchJob>,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -4696,10 +4690,24 @@ struct RefBlur {
     passes: Vec<RefBlurPass>,
 }
 
+/// Output store operation performed by the vertical pass of [`RefBlur`].
+#[cfg(feature = "wgpu-backend")]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum RefBlurStoreMode {
+    /// `output = scale * blur`
+    Store = 0,
+    /// `output += scale * blur`
+    Add = 1,
+    /// `output = max(scale * blur, 0.0)` (Row #4a: fused grain USM clamp)
+    ClampZero = 2,
+    /// `output = (1.0 + scale) * output - scale * blur` (Row #6b: fused in-place unsharp)
+    UnsharpCombine = 3,
+}
+
 /// Amplitude and σ/λ ratio of the three Gaussians that approximate an
 /// exponential PSF. Same table as `exponential_filter_channel` (Python
 /// `_EXPONENTIAL_GAUSSIAN_FITS[3]`).
-#[cfg(feature = "wgpu-backend")]
 #[cfg(feature = "wgpu-backend")]
 const EXPONENTIAL_GAUSSIAN_FIT: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
 
@@ -4746,6 +4754,28 @@ fn build_ref_blur_channels(
     sigma: [f32; 3],
     scale: [f32; 3],
     accumulate: bool,
+    active: [bool; 3],
+    label: &str,
+) -> RefBlur {
+    let mode = if accumulate { RefBlurStoreMode::Add } else { RefBlurStoreMode::Store };
+    build_ref_blur_mode(device, backend, width, height, src, mid, out, sigma, scale, mode, active, label)
+}
+
+/// [`build_ref_blur_channels`] with an explicit vertical store mode (`Store`,
+/// `Add`, `ClampZero`, or in-place `UnsharpCombine`).
+#[cfg(feature = "wgpu-backend")]
+#[allow(clippy::too_many_arguments)]
+fn build_ref_blur_mode(
+    device: &wgpu::Device,
+    backend: &WgpuBackend,
+    width: u32,
+    height: u32,
+    src: &wgpu::Buffer,
+    mid: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    sigma: [f32; 3],
+    scale: [f32; 3],
+    store_mode: RefBlurStoreMode,
     active: [bool; 3],
     label: &str,
 ) -> RefBlur {
@@ -4798,7 +4828,7 @@ fn build_ref_blur_channels(
         width,
         height,
         vertical: 0,
-        accumulate: accumulate as u32,
+        accumulate: store_mode as u32,
         mask: [0; 4],
         scale: [scale[0], scale[1], scale[2], 0.0],
         g1: [0.0; 4],
@@ -4867,7 +4897,7 @@ fn build_ref_blur_channels(
         for vertical in [0u32, 1] {
             let (input, output) = if vertical == 0 { (src, mid) } else { (mid, out) };
             let params = FirParams {
-                accumulate: if vertical == 0 { 0 } else { accumulate as u32 },
+                accumulate: if vertical == 0 { 0 } else { store_mode as u32 },
                 scale: if vertical == 0 { [1.0; 4] } else { fir.scale },
                 ..fir
             };
@@ -5412,6 +5442,38 @@ fn build_reduced_blur_group(
     label: &str,
     build_blurs: impl FnOnce(u32, u32, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) -> Vec<RefBlur>,
 ) -> ReducedBlurGroup {
+    build_reduced_blur_group_scaled(
+        device,
+        backend,
+        width,
+        height,
+        scale,
+        src,
+        out,
+        out_scale,
+        [1.0; 3],
+        accumulate,
+        label,
+        build_blurs,
+    )
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[allow(clippy::too_many_arguments)]
+fn build_reduced_blur_group_scaled(
+    device: &wgpu::Device,
+    backend: &WgpuBackend,
+    width: u32,
+    height: u32,
+    scale: u32,
+    src: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    out_scale: [f32; 3],
+    post_scale: [f32; 3],
+    accumulate: bool,
+    label: &str,
+    build_blurs: impl FnOnce(u32, u32, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) -> Vec<RefBlur>,
+) -> ReducedBlurGroup {
     let small_w = width.div_ceil(scale).max(1);
     let small_h = height.div_ceil(scale).max(1);
     let small_pixels = small_w * small_h;
@@ -5470,6 +5532,7 @@ fn build_reduced_blur_group(
         clear_first: u32,
         _pad: [u32; 2],
         channel_scale: [f32; 4],
+        post_scale: [f32; 4],
     }
     let upsample = make_linear_job(
         device,
@@ -5485,6 +5548,7 @@ fn build_reduced_blur_group(
             clear_first: (!accumulate) as u32,
             _pad: [0; 2],
             channel_scale: [out_scale[0], out_scale[1], out_scale[2], 0.0],
+            post_scale: [post_scale[0], post_scale[1], post_scale[2], 0.0],
         },
         &small_acc,
         out,
@@ -5516,21 +5580,27 @@ fn build_halation_state(
 
     // ── Scatter: core → buf_c, exponential tail → buf_d, per channel ──
     // CPU: `scattered = (1-w)·G(σ_core) + w·exp_filter(λ_tail)`, skipped
-    // entirely when scatter_amount is 0.
+    // entirely when scatter_amount is 0. When every core channel has radius 0
+    // (`!ref_blur_effective`), `scatter_core` is the 1-tap identity: skip it
+    // and let `scatter_mix.wgsl` read `result` directly (Row #7b).
+    let core_effective = hp.scatter_core_px.iter().any(|&s| ref_blur_effective(s));
     let (scatter_blurs, scatter_reduced) = if hp.scatter_amount > 0.0 {
-        let mut full = vec![build_ref_blur(
-            device,
-            backend,
-            width,
-            height,
-            buf_b,
-            buf_a,
-            &buf_c,
-            hp.scatter_core_px,
-            [1.0; 3],
-            false,
-            "scatter_core",
-        )];
+        let mut full = Vec::new();
+        if core_effective {
+            full.push(build_ref_blur(
+                device,
+                backend,
+                width,
+                height,
+                buf_b,
+                buf_a,
+                &buf_c,
+                hp.scatter_core_px,
+                [1.0; 3],
+                false,
+                "scatter_core",
+            ));
+        }
         let mut reduced = Vec::new();
         for (k, &(amp, ratio)) in EXPONENTIAL_GAUSSIAN_FIT.iter().enumerate() {
             let sigma = hp.scatter_tail_px.map(|l| (ratio * l as f64) as f32);
@@ -5602,7 +5672,7 @@ fn build_halation_state(
     struct ScatterMixParams {
         n_pixels: u32,
         scatter_amount: f32,
-        _pad0: u32,
+        core_from_result: u32,
         _pad1: u32,
         // vec4<f32>: per-channel tail weights, .w padding for 16-byte alignment
         tail_weight: [f32; 4],
@@ -5612,7 +5682,7 @@ fn build_halation_state(
         contents: bytemuck::bytes_of(&ScatterMixParams {
             n_pixels: n_pixels as u32,
             scatter_amount: hp.scatter_amount,
-            _pad0: 0,
+            core_from_result: (!core_effective) as u32,
             _pad1: 0,
             tail_weight: [
                 hp.scatter_tail_weight[0],
@@ -5623,6 +5693,9 @@ fn build_halation_state(
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
+    // When `core_effective` is false, bind `buf_d` as dummy read-only core_buf
+    // (never selected by `scatter_mix.wgsl`) to avoid aliasing `buf_b`.
+    let core_binding = if core_effective { &buf_c } else { &buf_d };
     let scatter_mix_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("halation_scatter_mix_bg"),
         layout: &scatter_mix_pipe.layout,
@@ -5633,7 +5706,7 @@ fn build_halation_state(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: buf_c.as_entire_binding(),
+                resource: core_binding.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -5655,7 +5728,8 @@ fn build_halation_state(
     // CPU: `hb = Σ_k decay_k · G(σ_first·√(k+1))` per channel, with decay
     // normalized to sum to 1, computed in f64. Each bounce blur writes its
     // weighted result straight into the accumulator buf_d. Skipped when no
-    // channel has any strength.
+    // channel has any strength. Per-channel renormalization (`1 / (1 + a_tot)`)
+    // is folded directly into the final bounce add/upsample pass (Row #7a).
     let n = hp.halation_n_bounces as usize;
     let active = n >= 1 && hp.halation_a_tot.iter().any(|&a| a > 0.0);
     let mut decay: Vec<f64> = (0..n).map(|k| (hp.halation_bounce_decay as f64).powi(k as i32)).collect();
@@ -5664,6 +5738,15 @@ fn build_halation_state(
         *d /= decay_sum;
     }
     let active_ch = hp.halation_a_tot.map(|a| a > 0.0);
+    let renorm_scale = if hp.halation_renormalize {
+        [
+            1.0 / (1.0 + hp.halation_a_tot[0]),
+            1.0 / (1.0 + hp.halation_a_tot[1]),
+            1.0 / (1.0 + hp.halation_a_tot[2]),
+        ]
+    } else {
+        [1.0; 3]
+    };
     let bounce0_sigma = hp.halation_first_sigma_px.map(|s| s.max(1e-6) as f32);
     let hal_scale = if active {
         reduced_blur_scale(width, height, &bounce0_sigma, active_ch, 4)
@@ -5671,7 +5754,7 @@ fn build_halation_state(
         1
     };
     let (halation_blurs, halation_reduced, halation_final_add) = if active && hal_scale > 1 {
-        let reduced = build_reduced_blur_group(
+        let reduced = build_reduced_blur_group_scaled(
             device,
             backend,
             width,
@@ -5680,6 +5763,7 @@ fn build_halation_state(
             buf_b,
             buf_b,
             hp.halation_a_tot,
+            renorm_scale,
             true,
             "halation",
             |sw, sh, s_src, s_mid, s_out| {
@@ -5718,7 +5802,7 @@ fn build_halation_state(
                 let sigma = hp
                     .halation_first_sigma_px
                     .map(|s| (s * ((k as f64) + 1.0).sqrt()).max(1e-6) as f32);
-                build_ref_blur(
+                build_ref_blur_channels(
                     device,
                     backend,
                     width,
@@ -5729,15 +5813,14 @@ fn build_halation_state(
                     sigma,
                     [wk as f32; 3],
                     k > 0,
+                    active_ch,
                     &format!("halation_bounce_{k}"),
                 )
             })
             .collect();
 
-        // Final add: result[c] += a_tot[c] * accumulator[c]. Per-channel
-        // because halation_strength varies dramatically across channels
-        // (Portra zeros out blue entirely). Uses the per-channel variant
-        // of add_scaled.
+        // Final add + optional renormalization:
+        // `result[c] = (result[c] + a_tot[c] * accumulator[c]) * renorm_scale[c]`.
         let final_add_pipe = backend.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl"),
             &[
@@ -5754,6 +5837,7 @@ fn build_halation_state(
             _pad1: u32,
             _pad2: u32,
             scale: [f32; 4],
+            post_scale: [f32; 4],
         }
         let final_add_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("halation_final_add_params"),
@@ -5768,6 +5852,7 @@ fn build_halation_state(
                     hp.halation_a_tot[2],
                     0.0,
                 ],
+                post_scale: [renorm_scale[0], renorm_scale[1], renorm_scale[2], 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
@@ -5799,66 +5884,6 @@ fn build_halation_state(
         (Vec::new(), None, None)
     };
 
-    // Per-channel renormalize: `result[c] /= 1 + a_tot[c]`. Uses the
-    // pre-computed inverse factor passed in `inv_factor.xyz`.
-    let halation_renormalize = if hp.halation_renormalize {
-        let renorm_pipe = backend.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/halation_renormalize.wgsl"),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: false },
-            ],
-        );
-        #[repr(C)]
-        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-        struct RenormParams {
-            n_pixels: u32,
-            _pad: u32,
-            // f32x4: .xyz used, .w padding to align next vec4. Two u32
-            // header fields above push this to offset 16, matching the
-            // WGSL std140 layout.
-            _gap: [u32; 2],
-            inv_factor: [f32; 4],
-        }
-        let inv = [
-            1.0 / (1.0 + hp.halation_a_tot[0]),
-            1.0 / (1.0 + hp.halation_a_tot[1]),
-            1.0 / (1.0 + hp.halation_a_tot[2]),
-            0.0,
-        ];
-        let renorm_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("halation_renorm_params"),
-            contents: bytemuck::bytes_of(&RenormParams {
-                n_pixels: n_pixels as u32,
-                _pad: 0,
-                _gap: [0, 0],
-                inv_factor: inv,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let renorm_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("halation_renorm_bg"),
-            layout: &renorm_pipe.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: renorm_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                },
-            ],
-        });
-        Some(DispatchJob {
-            _params_buf: renorm_params,
-            pipeline: renorm_pipe,
-            bg: renorm_bg,
-        })
-    } else {
-        None
-    };
-
     HalationState {
         buf_c,
         buf_d,
@@ -5868,7 +5893,6 @@ fn build_halation_state(
         halation_blurs,
         halation_reduced,
         halation_final_add,
-        halation_renormalize,
     }
 }
 
@@ -5901,7 +5925,7 @@ impl HalationState {
             dispatch_linear(encoder, &self.scatter_mix);
         }
 
-        // Halation bounces
+        // Halation bounces (renormalization fused into upsample / final_add)
         for blur in &self.halation_blurs {
             blur.encode(encoder);
         }
@@ -5910,11 +5934,6 @@ impl HalationState {
         }
         if let Some(final_add) = &self.halation_final_add {
             dispatch_linear(encoder, final_add);
-        }
-        if !self.halation_blurs.is_empty() || self.halation_reduced.is_some() {
-            if let Some(rn) = &self.halation_renormalize {
-                dispatch_linear(encoder, rn);
-            }
         }
     }
 }
@@ -7374,18 +7393,15 @@ impl ChromaDenoiseState {
     }
 }
 
-/// Pre-built unsharp mask pass — owns the blur and the combine dispatch.
+/// Pre-built unsharp mask pass — folds `(1 + amount) * orig - amount * blur`
+/// directly into the vertical `RefBlur` pass in place on `buf_b` (Row #6b),
+/// eliminating the separate `unsharp_combine` dispatch, `copy_buffer_to_buffer`,
+/// and both full-frame scratch buffers.
 ///
 /// CPU equivalent: `spektrafilm_model::diffusion::apply_unsharp_mask`.
-/// The combine shader writes to a temp buffer (avoids same-pass
-/// aliasing); `encode_passes` then `copy_buffer_to_buffer`s the result
-/// back into buf_b so the rest of the pipeline doesn't need to know
-/// about the temporary.
 #[cfg(feature = "wgpu-backend")]
 struct UnsharpState {
     blur: RefBlur,
-    combine: DispatchJob,
-    out_buf: wgpu::Buffer, // combine target; copied back to buf_b at the end
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -7397,102 +7413,31 @@ fn build_unsharp_state(
     height: u32,
     buf_a: &wgpu::Buffer,
     buf_b: &wgpu::Buffer,
-    scratch: &[wgpu::Buffer],
     backend: &WgpuBackend,
 ) -> UnsharpState {
-    let n_pixels = (width as usize) * (height as usize);
-    let out_buf = scratch[0].clone();
-    let blur_dst = &scratch[1];
-
-    // Blur B → S1 (A as intermediate), then combine B + S1 → S0 and copy
-    // S0 → B. CPU: `backend.gaussian_blur` = `gaussian_blur_channel`.
-    let blur = build_ref_blur(device, backend, width, height, buf_b, buf_a, blur_dst, [up.sigma_px; 3], [1.0; 3], false, "unsharp");
-
-    // ── Combine: out = (1+amount)*orig - amount*blurred
-    let combine_pipe = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/unsharp_combine.wgsl"),
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
+    // Row pass reads buf_b → writes buf_a; col pass reads buf_a and updates
+    // buf_b in place: `buf_b = (1 + amount) * buf_b - amount * blur`.
+    let blur = build_ref_blur_mode(
+        device,
+        backend,
+        width,
+        height,
+        buf_b,
+        buf_a,
+        buf_b,
+        [up.sigma_px; 3],
+        [up.amount; 3],
+        RefBlurStoreMode::UnsharpCombine,
+        [true; 3],
+        "unsharp",
     );
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct CombineParams {
-        n_pixels: u32,
-        amount: f32,
-        _pad0: u32,
-        _pad1: u32,
-    }
-    let combine_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("unsharp_combine_params"),
-        contents: bytemuck::bytes_of(&CombineParams {
-            n_pixels: n_pixels as u32,
-            amount: up.amount,
-            _pad0: 0,
-            _pad1: 0,
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let combine_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("unsharp_combine_bg"),
-        layout: &combine_pipe.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: combine_params.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buf_b.as_entire_binding(),
-            }, // a = original
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: blur_dst.as_entire_binding(),
-            }, // b = blurred
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: out_buf.as_entire_binding(),
-            }, // out = sharpened
-        ],
-    });
-    let combine = DispatchJob {
-        _params_buf: combine_params,
-        pipeline: combine_pipe,
-        bg: combine_bg,
-    };
-
-    UnsharpState {
-        blur,
-        combine,
-        out_buf,
-    }
+    UnsharpState { blur }
 }
 
 #[cfg(feature = "wgpu-backend")]
 impl UnsharpState {
-    fn encode_passes(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        n_pixels: u32,
-        buf_b: &wgpu::Buffer,
-        img_bytes: u64,
-    ) {
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
         self.blur.encode(encoder);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("unsharp_combine"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.combine.pipeline.pipeline);
-            pass.set_bind_group(0, &self.combine.bg, &[]);
-            dispatch_linear(&mut pass, n_pixels, self.combine.pipeline.workgroup_size);
-        }
-        // Copy sharpened result back into buf_b so the downstream
-        // readback sees it without needing to know we used a temp.
-        encoder.copy_buffer_to_buffer(&self.out_buf, 0, buf_b, 0, img_bytes);
     }
 }
 
@@ -8290,14 +8235,20 @@ fn build_grain_state(
         }
     }
 
-    // 3. Pixel blur.
-    let (cur, other) = if gp.blur_px > 0.0 {
-        passes.push(GrainPass::Blur(build_ref_blur(
-            device, backend, width, height, acc, mid, layer_buf, [gp.blur_px; 3], [1.0; 3], false, "grain",
+    // 3. Pixel blur. When the multiplicative USM follows, fold its `max(x, 0)`
+    // clamp into the vertical blur store (Row #4a) and drop `grain_usm_clamp`.
+    let (cur, other, clamped) = if ref_blur_effective(gp.blur_px) {
+        let store_mode = if gp.mult_usm.is_some() {
+            RefBlurStoreMode::ClampZero
+        } else {
+            RefBlurStoreMode::Store
+        };
+        passes.push(GrainPass::Blur(build_ref_blur_mode(
+            device, backend, width, height, acc, mid, layer_buf, [gp.blur_px; 3], [1.0; 3], store_mode, [true; 3], "grain",
         )));
-        (layer_buf, acc)
+        (layer_buf, acc, gp.mult_usm.is_some())
     } else {
-        (acc, layer_buf)
+        (acc, layer_buf, false)
     };
 
     // 4. Multiplicative unsharp mask.
@@ -8337,7 +8288,9 @@ fn build_grain_state(
             _pad: u32,
         }
         let usm = |mode| UsmParams { n_pixels, mode, amount, _pad: 0 };
-        passes.push(GrainPass::Linear(job(&usm_pipe, "grain_usm_clamp", bytemuck::bytes_of(&usm(0)), &[cur, other]), n_pixels));
+        if !clamped {
+            passes.push(GrainPass::Linear(job(&usm_pipe, "grain_usm_clamp", bytemuck::bytes_of(&usm(0)), &[cur, other]), n_pixels));
+        }
         passes.push(GrainPass::Blur(build_ref_blur(
             device, backend, width, height, cur, mid, other, [sigma; 3], [1.0; 3], false, "grain_usm",
         )));
@@ -8898,17 +8851,27 @@ mod reduced_blur_tests {
                 .collect();
             #[repr(C)]
             #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-            struct ScaleP { n: u32, p0: u32, p1: u32, p2: u32, scale: [f32; 4] }
+            struct AddScaleP { n: u32, p0: u32, p1: u32, p2: u32, scale: [f32; 4], post_scale: [f32; 4] }
             let fa_job = make_linear_job(
                 &backend.device,
                 &backend,
                 "f_add",
                 include_str!("../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl"),
-                &ScaleP { n: w * h, p0: 0, p1: 0, p2: 0, scale: [hp.halation_a_tot[0], hp.halation_a_tot[1], hp.halation_a_tot[2], 0.0] },
+                &AddScaleP {
+                    n: w * h,
+                    p0: 0,
+                    p1: 0,
+                    p2: 0,
+                    scale: [hp.halation_a_tot[0], hp.halation_a_tot[1], hp.halation_a_tot[2], 0.0],
+                    post_scale: [1.0, 1.0, 1.0, 0.0],
+                },
                 &f_d,
                 &f_b,
                 w * h,
             );
+            #[repr(C)]
+            #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+            struct ScaleP { n: u32, p0: u32, p1: u32, p2: u32, scale: [f32; 4] }
             let rn_pipe = backend.cached_pipeline(
                 include_str!("../../spektrafilm-shaders/wgsl/halation_renormalize.wgsl"),
                 &[wgpu::BufferBindingType::Uniform, wgpu::BufferBindingType::Storage { read_only: false }],
@@ -10189,7 +10152,7 @@ mod grain_tests {
         assert!(limits.max_storage_buffer_binding_size as u64 >= bytes);
     }
 
-    fn run_and_read(
+    pub(super) fn run_and_read(
         backend: &WgpuBackend,
         buf: &wgpu::Buffer,
         bytes: usize,
@@ -10813,6 +10776,341 @@ mod silvr_speed_tests {
                     assert_eq!(w, b, "{name}, gamma {gamma_inv:?}: value {} channel {}", values[i], i % 3);
                 }
             }
+        }
+    }
+
+    /// Row #6b: in-place `UnsharpState` (fusing `(1 + amount) * orig - amount * blur`
+    /// into the vertical `RefBlur` pass) must match the separate blur +
+    /// `unsharp_combine.wgsl` dispatch bit-for-bit for both FIR and IIR radii.
+    #[test]
+    fn unsharp_in_place_matches_separate_blur_and_combine_bit_for_bit() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (w, h) = (97u32, 61u32);
+        let n = (w * h) as usize;
+        let floats = n * 3;
+        let bytes = (floats * 4) as usize;
+        let mut input = Vec::with_capacity(floats);
+        let mut s = 0x51a7_u32;
+        for _ in 0..floats {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            input.push((s as f32 / u32::MAX as f32) * 1.4 - 0.1);
+        }
+        let mk_buf = |label: &str, data: &[f32]| {
+            backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let zeros = vec![0.0f32; floats];
+        let combine_pipe = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/unsharp_combine.wgsl"),
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ],
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct CombineP { n_pixels: u32, amount: f32, p0: u32, p1: u32 }
+
+        for (sigma_px, amount) in [(0.7f32, 0.7f32), (1.8, 0.5), (4.0, 0.65)] {
+            // Fused in-place UnsharpState on buf_b.
+            let fused_a = mk_buf("usm_fused_a", &zeros);
+            let fused_b = mk_buf("usm_fused_b", &input);
+            let up = crate::UnsharpGpuParams { sigma_px, amount };
+            let state = build_unsharp_state(&backend.device, &up, w, h, &fused_a, &fused_b, &backend);
+            let fused = grain_tests::run_and_read(&backend, &fused_b, bytes, |enc| {
+                state.encode_passes(enc);
+            });
+
+            // Reference: separate ref_blur + unsharp_combine.wgsl.
+            let ref_a = mk_buf("usm_ref_a", &zeros);
+            let ref_b = mk_buf("usm_ref_b", &input);
+            let ref_blur_dst = mk_buf("usm_ref_blur", &zeros);
+            let ref_out = mk_buf("usm_ref_out", &zeros);
+            let blur = build_ref_blur(&backend.device, &backend, w, h, &ref_b, &ref_a, &ref_blur_dst, [sigma_px; 3], [1.0; 3], false, "usm_ref");
+            let cp = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("usm_ref_cp"),
+                contents: bytemuck::bytes_of(&CombineP { n_pixels: n as u32, amount, p0: 0, p1: 0 }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("usm_ref_bg"),
+                layout: &combine_pipe.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: cp.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: ref_b.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: ref_blur_dst.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: ref_out.as_entire_binding() },
+                ],
+            });
+            let reference = grain_tests::run_and_read(&backend, &ref_out, bytes, |enc| {
+                blur.encode(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("usm_ref_combine"), timestamp_writes: None });
+                pass.set_pipeline(&combine_pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                dispatch_linear(&mut pass, n as u32, combine_pipe.workgroup_size);
+            });
+            for (i, (a, b)) in fused.iter().zip(&reference).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "unsharp sigma={sigma_px} amount={amount} idx={i}: fused={a} ref={b}");
+            }
+        }
+    }
+
+    /// Row #4a: `RefBlurStoreMode::ClampZero` must match `Store` followed by
+    /// `max(x, 0.0)` bit-for-bit across both FIR and IIR radii.
+    #[test]
+    fn ref_blur_clamp_zero_matches_separate_clamp_bit_for_bit() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (w, h) = (83u32, 53u32);
+        let floats = (w * h * 3) as usize;
+        let bytes = floats * 4;
+        let mut input = Vec::with_capacity(floats);
+        let mut s = 0x9e37_u32;
+        for _ in 0..floats {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            input.push((s as f32 / u32::MAX as f32) * 2.0 - 1.0);
+        }
+        let mk_buf = |label: &str, data: &[f32]| {
+            backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let zeros = vec![0.0f32; floats];
+        for sigma in [0.8f32, 3.5f32] {
+            let src = mk_buf("cz_src", &input);
+            let mid = mk_buf("cz_mid", &zeros);
+            let out_fused = mk_buf("cz_out_fused", &zeros);
+            let out_ref = mk_buf("cz_out_ref", &zeros);
+            let blur_fused = build_ref_blur_mode(&backend.device, &backend, w, h, &src, &mid, &out_fused, [sigma; 3], [1.0; 3], RefBlurStoreMode::ClampZero, [true; 3], "cz_fused");
+            let blur_ref = build_ref_blur(&backend.device, &backend, w, h, &src, &mid, &out_ref, [sigma; 3], [1.0; 3], false, "cz_ref");
+            let fused = grain_tests::run_and_read(&backend, &out_fused, bytes, |enc| blur_fused.encode(enc));
+            let reference = grain_tests::run_and_read(&backend, &out_ref, bytes, |enc| blur_ref.encode(enc));
+            for (i, (a, b)) in fused.iter().zip(&reference).enumerate() {
+                let expected = b.max(0.0);
+                assert_eq!(a.to_bits(), expected.to_bits(), "clamp_zero sigma={sigma} idx={i}: fused={a} expected={expected}");
+            }
+        }
+    }
+
+    /// Rows #7a and #7b: halation with identity `scatter_core` skipped (via
+    /// `core_from_result`), inactive bounce channels skipped, and renormalization
+    /// folded into `add_scaled_per_channel` / `upsample_bilinear_add` must match
+    /// the unfused sequence bit-for-bit.
+    #[test]
+    fn halation_fused_renorm_and_identity_core_skip_match_unfused_bit_for_bit() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (w, h) = (96u32, 64u32);
+        let n = w * h;
+        let floats = (n * 3) as usize;
+        let bytes = floats * 4;
+        let mut input = Vec::with_capacity(floats);
+        let mut s = 0x1357_u32;
+        for _ in 0..floats {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            input.push(s as f32 / u32::MAX as f32);
+        }
+        let mk_buf = |label: &str, data: &[f32]| {
+            backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let zeros = vec![0.0f32; floats];
+        // Poison scratch buffers with NaNs so any accidental read of an inactive
+        // channel or skipped scatter_core buffer would immediately fail.
+        let nans = vec![f32::NAN; floats];
+        let hp = crate::HalationGpuParams {
+            scatter_core_px: [0.1, 0.1, 0.1], // < 1/6 px -> identity core!
+            scatter_tail_px: [0.8, 0.8, 0.8], // all 3 exp components < 2.8 px -> full-res exact!
+            scatter_tail_weight: [0.78, 0.65, 0.67],
+            scatter_amount: 0.35,
+            halation_first_sigma_px: [1.5, 1.5, 1.5], // full-res bounces (scale=1)
+            halation_n_bounces: 2,
+            halation_bounce_decay: 0.5,
+            halation_a_tot: [0.05, 0.015, 0.0], // blue channel inactive
+            halation_amount: 1.0,
+            halation_renormalize: true,
+        };
+
+        // Fused HalationState (identity core skipped, blue bounce skipped, renorm fused).
+        let a1 = mk_buf("hf_a", &zeros);
+        let b1 = mk_buf("hf_b", &input);
+        let s1 = [mk_buf("hf_s0", &nans), mk_buf("hf_s1", &nans)];
+        let state = build_halation_state(&backend.device, &hp, w, h, &a1, &b1, &s1, &backend);
+        let fused = grain_tests::run_and_read(&backend, &b1, bytes, |enc| {
+            state.encode_passes(enc, n);
+        });
+
+        // Unfused reference (runs 1-tap scatter_core, all 3 bounce channels, separate add + renorm).
+        let a2 = mk_buf("hr_a", &zeros);
+        let b2 = mk_buf("hr_b", &input);
+        let c2 = mk_buf("hr_c", &zeros);
+        let d2 = mk_buf("hr_d", &zeros);
+        let sc = build_ref_blur(&backend.device, &backend, w, h, &b2, &a2, &c2, hp.scatter_core_px, [1.0; 3], false, "hr_sc");
+        let st = build_ref_exponential_blur(&backend.device, &backend, w, h, &b2, &a2, &d2, hp.scatter_tail_px, [1.0; 3], false, "hr_st");
+        let sm_pipe = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/scatter_mix.wgsl"),
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ],
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct MixP { n: u32, sa: f32, core_from_result: u32, p1: u32, tw: [f32; 4] }
+        let sm_p = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hr_sm_p"),
+            contents: bytemuck::bytes_of(&MixP {
+                n,
+                sa: hp.scatter_amount,
+                core_from_result: 0,
+                p1: 0,
+                tw: [hp.scatter_tail_weight[0], hp.scatter_tail_weight[1], hp.scatter_tail_weight[2], 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let sm_bg = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hr_sm_bg"),
+            layout: &sm_pipe.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: sm_p.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: c2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: d2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b2.as_entire_binding() },
+            ],
+        });
+        let decay = [2.0 / 3.0, 1.0 / 3.0];
+        let bounces: Vec<_> = decay
+            .iter()
+            .enumerate()
+            .map(|(k, &wk)| {
+                let sig = hp.halation_first_sigma_px.map(|s| (s * ((k as f64) + 1.0).sqrt()).max(1e-6) as f32);
+                build_ref_blur(&backend.device, &backend, w, h, &b2, &a2, &d2, sig, [wk as f32; 3], k > 0, "hr_hb")
+            })
+            .collect();
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct AddP { n: u32, p0: u32, p1: u32, p2: u32, scale: [f32; 4], post_scale: [f32; 4] }
+        let fa_job = make_linear_job(
+            &backend.device,
+            &backend,
+            "hr_add",
+            include_str!("../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl"),
+            &AddP {
+                n,
+                p0: 0,
+                p1: 0,
+                p2: 0,
+                scale: [hp.halation_a_tot[0], hp.halation_a_tot[1], hp.halation_a_tot[2], 0.0],
+                post_scale: [1.0, 1.0, 1.0, 0.0],
+            },
+            &d2,
+            &b2,
+            n,
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct RnP { n: u32, p0: u32, p1: u32, p2: u32, inv: [f32; 4] }
+        let rn_pipe = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/halation_renormalize.wgsl"),
+            &[wgpu::BufferBindingType::Uniform, wgpu::BufferBindingType::Storage { read_only: false }],
+        );
+        let inv = [
+            1.0 / (1.0 + hp.halation_a_tot[0]),
+            1.0 / (1.0 + hp.halation_a_tot[1]),
+            1.0 / (1.0 + hp.halation_a_tot[2]),
+            0.0,
+        ];
+        let rn_p = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hr_rn_p"),
+            contents: bytemuck::bytes_of(&RnP { n, p0: 0, p1: 0, p2: 0, inv }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let rn_bg = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hr_rn_bg"),
+            layout: &rn_pipe.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: rn_p.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b2.as_entire_binding() },
+            ],
+        });
+        let reference = grain_tests::run_and_read(&backend, &b2, bytes, |enc| {
+            sc.encode(enc);
+            for b in &st { b.encode(enc); }
+            {
+                let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hr_sm"), timestamp_writes: None });
+                p.set_pipeline(&sm_pipe.pipeline);
+                p.set_bind_group(0, &sm_bg, &[]);
+                dispatch_linear(&mut p, n, sm_pipe.workgroup_size);
+            }
+            for b in &bounces { b.encode(enc); }
+            fa_job.encode(enc, "hr_add");
+            {
+                let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hr_rn"), timestamp_writes: None });
+                p.set_pipeline(&rn_pipe.pipeline);
+                p.set_bind_group(0, &rn_bg, &[]);
+                dispatch_linear(&mut p, n, rn_pipe.workgroup_size);
+            }
+        });
+        for (i, (a, b)) in fused.iter().zip(&reference).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "halation full-res fused idx={i}: fused={a} ref={b}");
+        }
+
+        // Reduced-res bounce upsample with fused `post_scale` vs separate upsample + renorm.
+        let ub1 = mk_buf("hru_b1", &input);
+        let ub2 = mk_buf("hru_b2", &input);
+        let active_ch = [true, true, false];
+        let renorm = [inv[0], inv[1], inv[2]];
+        let g_fused = build_reduced_blur_group_scaled(
+            &backend.device, &backend, w, h, 2, &ub1, &ub1, hp.halation_a_tot, renorm, true, "hru_f",
+            |sw, sh, ss, sm, so| vec![build_ref_blur_channels(&backend.device, &backend, sw, sh, ss, sm, so, [2.0; 3], [1.0; 3], false, active_ch, "hru_fb")],
+        );
+        let g_ref = build_reduced_blur_group(
+            &backend.device, &backend, w, h, 2, &ub2, &ub2, hp.halation_a_tot, true, "hru_r",
+            |sw, sh, ss, sm, so| vec![build_ref_blur_channels(&backend.device, &backend, sw, sh, ss, sm, so, [2.0; 3], [1.0; 3], false, active_ch, "hru_rb")],
+        );
+        let rn_bg2 = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hru_rn_bg"),
+            layout: &rn_pipe.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: rn_p.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: ub2.as_entire_binding() },
+            ],
+        });
+        let red_fused = grain_tests::run_and_read(&backend, &ub1, bytes, |enc| g_fused.encode(enc));
+        let red_ref = grain_tests::run_and_read(&backend, &ub2, bytes, |enc| {
+            g_ref.encode(enc);
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hru_rn"), timestamp_writes: None });
+            p.set_pipeline(&rn_pipe.pipeline);
+            p.set_bind_group(0, &rn_bg2, &[]);
+            dispatch_linear(&mut p, n, rn_pipe.workgroup_size);
+        });
+        for (i, (a, b)) in red_fused.iter().zip(&red_ref).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "halation reduced-res fused idx={i}: fused={a} ref={b}");
         }
     }
 }
