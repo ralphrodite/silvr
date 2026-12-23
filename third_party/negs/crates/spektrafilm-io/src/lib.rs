@@ -22,6 +22,7 @@ pub mod denoise;
 pub mod encoding;
 pub mod film35;
 mod gain_map;
+mod highlights;
 pub mod icc;
 pub mod image_size;
 pub mod jpeg_fast;
@@ -33,6 +34,7 @@ pub mod raw;
 pub mod raw_merge;
 pub mod resize;
 pub mod save;
+pub mod vignette;
 mod white_balance;
 
 pub use colour::{InputColour, InputInterpretation, InputMode};
@@ -40,7 +42,11 @@ pub use metadata::{ImageMetadata, read_metadata};
 pub use save::save_image;
 pub use raw::LensCorrection;
 pub use rawler::imgop::develop::XTransDemosaic;
-pub use white_balance::{RawWhiteBalance, RawWhiteBalanceMode};
+pub use white_balance::{
+    RawWbBase, RawWhiteBalance, RawWhiteBalanceMode, adjustment_matrix_for as wb_adjustment_matrix,
+    applied_image as applied_wb_image, apply_image as apply_wb_image,
+    apply_pixel as apply_wb_pixel,
+};
 
 use std::path::Path;
 
@@ -129,6 +135,10 @@ pub struct LoadedImage {
     /// The size of the whole photograph: `image`'s, unless a reduced read
     /// ([`load_image_colour_limited`]) returned less.
     pub full_size: (u32, u32),
+    /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
+    /// or `Fixed`. Always `Fixed` unless requested via
+    /// [`load_image_colour_bounded_deferred_wb`].
+    pub wb_base: RawWbBase,
 }
 
 /// Shared preview/export loader. RAW WB applies to RAW files only, and the
@@ -156,11 +166,29 @@ pub fn load_image_colour_limited(
     interpretation: &InputInterpretation,
     max_long_side: u32,
 ) -> Result<LoadedImage> {
+    load_image_colour_limited_inner(path, formats, wb, lens, interpretation, max_long_side, false)
+}
+
+fn load_image_colour_limited_inner(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    max_long_side: u32,
+    defer_wb_adjustment: bool,
+) -> Result<LoadedImage> {
     let ext = extension(path);
     if is_raw_extension(&ext) {
         let decoded = raw::decode_raw(
             path,
-            raw::RawDecodeOptions { white_balance: wb, apply_orientation: true, lens_correction: lens, max_long_side },
+            raw::RawDecodeOptions {
+                white_balance: wb,
+                apply_orientation: true,
+                lens_correction: lens,
+                max_long_side,
+                defer_wb_adjustment,
+            },
             raw::RawDecoderPreference::Auto,
         )?;
         let full_size = decoded.reduced_from.unwrap_or((decoded.image.width, decoded.image.height));
@@ -169,6 +197,7 @@ pub fn load_image_colour_limited(
             colour: InputColour::raw(decoded.decoder),
             lens_correction_supported: decoded.lens_correction_supported,
             full_size,
+            wb_base: decoded.wb_base,
         });
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
@@ -177,7 +206,7 @@ pub fn load_image_colour_limited(
     let (img, info, format) = decode_no_limits(path)?;
     let (image, colour) = colour::convert(img, &info, interpretation, format == image::ImageFormat::Png)?;
     let full_size = (image.width, image.height);
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size })
+    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// As [`load_image_colour_limited`], optionally bounding the kept working copy
@@ -195,8 +224,35 @@ pub fn load_image_colour_bounded(
     max_long_side: u32,
     max_pixels: usize,
 ) -> Result<LoadedImage> {
+    load_image_colour_bounded_deferred_wb(path, formats, wb, lens, interpretation, max_long_side, max_pixels, false)
+}
+
+/// Like [`load_image_colour_bounded`], optionally allowing the RAW decoder to
+/// skip the final 3×3 white-balance adjustment matrix (`defer_wb_adjustment`)
+/// whenever applying it later is proven bit-identical to a full decode.
+/// Check [`LoadedImage::wb_base`] to know whether the returned pixels still
+/// need [`wb_adjustment_matrix`] applied.
+#[allow(clippy::too_many_arguments)]
+pub fn load_image_colour_bounded_deferred_wb(
+    path: &Path,
+    formats: Formats,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    interpretation: &InputInterpretation,
+    max_long_side: u32,
+    max_pixels: usize,
+    defer_wb_adjustment: bool,
+) -> Result<LoadedImage> {
     if max_pixels == 0 {
-        return load_image_colour_limited(path, formats, wb, lens, interpretation, max_long_side);
+        return load_image_colour_limited_inner(
+            path,
+            formats,
+            wb,
+            lens,
+            interpretation,
+            max_long_side,
+            defer_wb_adjustment,
+        );
     }
     let ext = extension(path);
     if is_raw_extension(&ext) {
@@ -213,6 +269,7 @@ pub fn load_image_colour_bounded(
             colour: InputColour::raw(kept.decoder),
             lens_correction_supported: kept.lens_correction_supported,
             full_size: kept.full_size,
+            wb_base: RawWbBase::Fixed,
         });
     }
     if formats == Formats::TiffPngRaw && !matches!(ext.as_str(), "tif" | "tiff" | "png") {
@@ -227,7 +284,7 @@ pub fn load_image_colour_bounded(
     } else {
         bounded::downsample_reference(&image, target)
     };
-    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size })
+    Ok(LoadedImage { image, colour, lens_correction_supported: false, full_size, wb_base: RawWbBase::Fixed })
 }
 
 /// Decode with the `image` crate's memory limits disabled and apply the
@@ -311,10 +368,9 @@ pub(crate) struct RawlerImage {
     pub libraw: Option<String>,
     /// The EXIF orientation (1 to 8), applied or not.
     pub orientation: u16,
-}
-
-fn load_raw_rawler(path: &Path, orient: bool, wb: RawWhiteBalance, lens: LensCorrection) -> Result<RawlerImage> {
-    load_raw_rawler_with(path, orient, wb, lens, Unpacker::Rawler)
+    /// Whether `image` is a reusable WB base (`D65Unadjusted` / `Monochrome`)
+    /// or `Fixed`.
+    pub wb_base: RawWbBase,
 }
 
 /// Who unpacks the sensor.
@@ -330,13 +386,20 @@ pub(crate) enum Unpacker {
     LibRawOnly,
 }
 
-/// [`load_raw_rawler`], with the sensor unpacked as `unpacker` says.
-pub(crate) fn load_raw_rawler_with(path: &Path, orient: bool, wb: RawWhiteBalance, lens: LensCorrection, unpacker: Unpacker) -> Result<RawlerImage> {
+/// [`load_raw_rawler_with_deferred`] with the sensor unpacked as `unpacker` says.
+pub(crate) fn load_raw_rawler_with_deferred(
+    path: &Path,
+    orient: bool,
+    wb: RawWhiteBalance,
+    lens: LensCorrection,
+    unpacker: Unpacker,
+    defer_wb: bool,
+) -> Result<RawlerImage> {
     use rawler::rawsource::RawSource;
     wb.validate()?;
     let src =
         RawSource::new(path).with_context(|| format!("opening RAW file: {}", path.display()))?;
-    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker)
+    develop_rawler_with(&src, orient, wb, lens, |_| XTransDemosaic::default(), unpacker, defer_wb)
 }
 
 /// [`load_raw_with_wb`] from the file's bytes, with rawler: for browsers,
@@ -362,6 +425,7 @@ pub fn load_raw_shared_bytes_colour(
         colour: InputColour::raw("rawler"),
         lens_correction_supported: raw.lens.is_some(),
         full_size,
+        wb_base: raw.wb_base,
     })
 }
 
@@ -393,7 +457,7 @@ fn develop_rawler(
     lens_correction: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
 ) -> Result<RawlerImage> {
-    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler)
+    develop_rawler_with(src, orient, wb, lens_correction, xtrans, Unpacker::Rawler, false)
 }
 
 fn develop_rawler_with(
@@ -403,6 +467,7 @@ fn develop_rawler_with(
     lens_correction: LensCorrection,
     xtrans: impl FnOnce(usize) -> XTransDemosaic,
     unpacker: Unpacker,
+    defer_wb: bool,
 ) -> Result<RawlerImage> {
     use rawler::decoders::RawDecodeParams;
     let decode_params = RawDecodeParams::default();
@@ -412,7 +477,7 @@ fn develop_rawler_with(
         Err(rawler::RawlerError::DecoderFailed("LibRaw requested".into()))
     };
     let (raw, libraw) = match decoded {
-        Ok(raw) => (raw, None),
+        Ok(raw) => (after_rawler_decode(raw), None),
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
         Err(e) => {
             let metadata = if unpacker == Unpacker::LibRawOnly { libraw::Metadata::LibRaw } else { libraw::Metadata::Best };
@@ -424,27 +489,86 @@ fn develop_rawler_with(
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
         Err(e) => bail!("RAW decode failed: {e:?}"),
     };
-    let area = lens_area(&raw);
-    // Silvr: DNG `GainMap`s go through Silvr's `lens::GainMaps` (the lens
-    // correction switch, the kept falloff, highlight headroom), never through
-    // upstream's `gain_map` as well, which would apply them a second time.
-    // Lens corrections are defined in sensor coordinates: before orientation.
-    // Their placement is rawler's frame, so none for LibRaw's (Nikon carries
-    // none anyway).
-    let gain_maps = if libraw.is_none() { lens::read_gain_maps_from(src) } else { None };
-    let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
-    // Silvr keeps part of the lens's falloff: the maps' colour shading stays whole.
-    let kept_falloff = (lens_correction.enabled && lens_correction.keep_vignette > 0)
-        .then(|| gain_maps.as_ref().map(|g| g.keeping_falloff(lens_correction.keep_vignette)))
-        .flatten();
-    let active_gains = if lens_correction.enabled { kept_falloff.as_ref().or(gain_maps.as_ref()) } else { None };
     let xtrans = xtrans(raw.width * raw.height);
-    let mut img = develop_decoded_full(raw, wb, xtrans, &[], active_gains)?;
-    if lens_correction.enabled && let Some(profile) = &profile {
+    #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+    let rawler_decoded = libraw.is_none();
+    let developed = develop_unpacked(src, raw, libraw, orient, wb, lens_correction, xtrans, defer_wb);
+    match developed {
+        // rawler decoded the file but couldn't develop it, as when it reads a
+        // crop past the sensor's edge (issue #50): its metadata is suspect, so
+        // LibRaw unpacks the file again with its own.
+        #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
+        Err(rawler_error) if rawler_decoded => {
+            eprintln!("rawler could not develop this RAW ({rawler_error:#}); developing it with LibRaw");
+            let unpacked = libraw::unpack(src, libraw::Metadata::LibRaw).map_err(|e| anyhow::anyhow!("{rawler_error:#}; {e}"))?;
+            develop_unpacked(src, unpacked.raw, Some((unpacked.version, unpacked.orientation)), orient, wb, lens_correction, xtrans, defer_wb)
+                .map_err(|e| anyhow::anyhow!("{rawler_error:#}; LibRaw: {e:#}"))
+        }
+        developed => developed,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test break what rawler decoded, as a misread crop would.
+    static RAWLER_DECODED_HOOK: std::cell::Cell<Option<fn(&mut rawler::RawImage)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_rawler_decode(mut raw: rawler::RawImage) -> rawler::RawImage {
+    if let Some(hook) = RAWLER_DECODED_HOOK.get() {
+        hook(&mut raw);
+    }
+    raw
+}
+
+#[cfg(not(test))]
+fn after_rawler_decode(raw: rawler::RawImage) -> rawler::RawImage {
+    raw
+}
+
+/// The develop after [`develop_rawler_with`]'s unpack: `libraw` holds LibRaw's
+/// version and orientation when LibRaw unpacked the sensor.
+#[allow(clippy::too_many_arguments)]
+fn develop_unpacked(
+    src: &rawler::rawsource::RawSource,
+    raw: rawler::RawImage,
+    libraw: Option<(String, Option<u16>)>,
+    orient: bool,
+    wb: RawWhiteBalance,
+    lens_correction: LensCorrection,
+    xtrans: XTransDemosaic,
+    defer_wb: bool,
+) -> Result<RawlerImage> {
+    let decode_params = rawler::decoders::RawDecodeParams::default();
+    // Silvr: DNG OpcodeList2 GainMaps honour `lens_correction.enabled` and
+    // `keep_vignette`, then feed into upstream's pre-demosaic `highlights` +
+    // `gain_map` path so highlight clipping is detected pre-GainMap and maps
+    // are never applied twice.
+    let lens_gain_maps = if libraw.is_none() { lens::read_gain_maps_from(src) } else { None };
+    let kept_falloff = (lens_correction.enabled && lens_correction.keep_vignette > 0)
+        .then(|| lens_gain_maps.as_ref().map(|g| g.keeping_falloff(lens_correction.keep_vignette)))
+        .flatten();
+    let gain_maps: Vec<gain_map::GainMap> = if lens_correction.enabled {
+        kept_falloff
+            .as_ref()
+            .or(lens_gain_maps.as_ref())
+            .map(lens::GainMaps::to_gain_maps)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let area = lens_area(&raw);
+    // Lens corrections are defined in sensor coordinates: before orientation.
+    // Read profile beforehand so we know whether `lens::apply` will run after WB.
+    let profile = if libraw.is_none() { lens::read_profile_from(src) } else { None };
+    let will_apply_lens = lens_correction.enabled && profile.is_some();
+    let (mut img, wb_base) = develop_decoded_with_deferred(raw, wb, xtrans, &gain_maps, defer_wb && !will_apply_lens)?;
+    if will_apply_lens && let Some(profile) = &profile {
         let area = area.filter(|a| a.developed == (img.width as usize, img.height as usize)).map(|a| a.area);
         lens::apply(&mut img, profile, area);
     }
-    let lens = profile.map(|p| p.source).or_else(|| gain_maps.map(|_| lens::Source::Dng));
+    let lens = profile.map(|p| p.source).or_else(|| lens_gain_maps.map(|_| lens::Source::Dng));
     // rawler still sets RawImage::orientation to Normal: read EXIF ourselves.
     let (libraw, orientation) = match libraw {
         Some((version, Some(orientation))) => (Some(version), orientation),
@@ -452,7 +576,7 @@ fn develop_rawler_with(
         None => (None, raw_exif_orientation(src, &decode_params)),
     };
     let image = if orient { img.oriented(orientation) } else { img };
-    Ok(RawlerImage { image, lens, libraw, orientation })
+    Ok(RawlerImage { image, lens, libraw, orientation, wb_base })
 }
 
 /// The active area (where DNG lens opcodes are defined) relative to the image
@@ -491,51 +615,42 @@ fn develop_decoded_with(
     xtrans: XTransDemosaic,
     gain_maps: &[gain_map::GainMap],
 ) -> Result<ImageBuf> {
-    develop_decoded_full(raw, wb, xtrans, gain_maps, None)
+    Ok(develop_decoded_with_deferred(raw, wb, xtrans, gain_maps, false)?.0)
 }
 
-/// Silvr: develops with upstream's `gain_map` list or Silvr's `lens::GainMaps`
-/// (one of them, never both: they read the same DNG opcodes).
-fn develop_decoded_full(
+fn develop_decoded_with_deferred(
     mut raw: rawler::RawImage,
     wb: RawWhiteBalance,
     xtrans: XTransDemosaic,
     gain_maps: &[gain_map::GainMap],
-    lens_gains: Option<&lens::GainMaps>,
-) -> Result<ImageBuf> {
-    debug_assert!(gain_maps.is_empty() || lens_gains.is_none(), "DNG GainMaps applied twice");
+    defer_wb: bool,
+) -> Result<(ImageBuf, RawWbBase)> {
     use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
     let mut dev = RawDevelop { xtrans, ..RawDevelop::default() };
     // Our `calibrate` replaces rawler's, which clips (see there).
     dev.steps.retain(|s| !matches!(s, ProcessingStep::SRgb | ProcessingStep::Calibrate));
-    let pre_gain = lens_gains.is_none() && gain_map::has_pre_demosaic(gain_maps, &raw);
-    if pre_gain || lens_gains.is_some() {
-        // Scale once and apply GainMaps in place; drop Rescale so rawler does
-        // not clone the full `Vec<f32>` on a second `apply_scaling()`.
-        dev.steps.retain(|s| !matches!(s, ProcessingStep::Rescale));
-    }
+    let pre_gain = gain_map::has_pre_demosaic(gain_maps, &raw);
+    // Scaled here, then gain maps, white balance and highlight
+    // reconstruction before rawler demosaics (see `highlights`).
+    dev.steps.retain(|s| !matches!(s, ProcessingStep::Rescale));
     // rawler guards `decode` against panics but not `develop_intermediate`,
     // which still has `panic!`/`unimplemented!`/`assert!` paths for unusual
     // files (e.g. Fuji SuperCCD with an active area, non-3x3 colour matrices
     // without a D65 entry). The GUI loads on its UI thread, so turn a panic
     // into an error instead of taking the app down.
-    let intermediate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+    let (intermediate, wb_base) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         white_balance::prepare(&mut raw, wb)?;
-        if let Some(gains) = lens_gains {
-            raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            gains.apply_raw(&mut raw);
-        } else if pre_gain {
-            raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            gain_map::apply_full(gain_maps, &mut raw);
-        }
+        let highlights = highlights::Highlights::new(&raw, wb, gain_maps);
+        let has_hl_recon = highlights.has_reconstruction();
+        raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        highlights.develop_full(&mut raw, gain_maps, pre_gain);
         // The develop consumes the sensor data, so it never holds a second
         // copy; the rest (the matrices, the white balance) calibrates.
         let meta = without_data(&mut raw);
         let mut intermediate = dev
             .develop_intermediate_owned(raw)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        if lens_gains.is_none()
-            && gain_map::has_post_demosaic_cfa(gain_maps, &meta)
+        if gain_map::has_post_demosaic_cfa(gain_maps, &meta)
             && meta.fuji_rotation_width.is_none()
             && let Intermediate::ThreeColor(ref mut pixels) = intermediate
         {
@@ -545,13 +660,26 @@ fn develop_decoded_full(
                 gain_map::apply_cfa_post_demosaic(gain_maps, pixels, crop.p.x, crop.p.y, active);
             }
         }
-        let mut intermediate = calibrate_with_gains_cct(&meta, intermediate, lens_gains, wb_target_cct(&wb));
-        white_balance::finish(&mut intermediate, wb, white_balance::is_monochrome(&meta))?;
-        Ok(intermediate)
+        let mut intermediate = calibrate(&meta, intermediate, wb_target_cct(&wb));
+        let mono = white_balance::is_monochrome(&meta);
+        // Defer `white_balance::finish` only when no step before it read
+        // temperature/tint: monochrome sensors ignore WB altogether; D65 color
+        // sensors only read temperature/tint when highlight reconstruction ran.
+        let wb_base = if mono {
+            RawWbBase::Monochrome
+        } else if defer_wb && wb.mode != RawWhiteBalanceMode::AsShot && !has_hl_recon {
+            RawWbBase::D65Unadjusted
+        } else {
+            RawWbBase::Fixed
+        };
+        if wb_base != RawWbBase::D65Unadjusted {
+            white_balance::finish(&mut intermediate, wb, mono)?;
+        }
+        Ok((intermediate, wb_base))
     }))
     .map_err(|p| anyhow::anyhow!("RAW develop failed: panicked: {}", panic_message(&p)))?
     .context("RAW develop failed")?;
-    Ok(intermediate_to_image_buf(intermediate))
+    Ok((intermediate_to_image_buf(intermediate), wb_base))
 }
 
 /// A copy of `raw` without its sensor data.
@@ -616,200 +744,72 @@ fn raw_exif_orientation(
     .unwrap_or(1)
 }
 
-/// Raw sensor values (white level 1) from which a pixel is desaturated toward
-/// neutral, reaching neutral at the white level. See [`calibrate`].
-const RAW_DESATURATE_FROM: f32 = 0.85;
-
-/// rawler 0.8's Calibrate step (white balance, then camera RGB → linear
-/// sRGB through the camera's D65 matrix, Bradford-adapted when it has
-/// none), without its final `clip_euclidean_norm_avg`. That clip floored
-/// negative channels (colours outside sRGB) and rescaled every pixel with a
-/// channel above 1, whether or not the sensor had clipped there, so bright
-/// but unclipped highlights lost their linearity and saturation. Here the
-/// result stays linear and unclamped. Only near the sensor's white level,
-/// where a clipped channel would show as false (typically magenta) colour,
-/// is a pixel blended toward the neutral of the same luminance: not at all
-/// below [`RAW_DESATURATE_FROM`] of the white level, fully at it.
-fn calibrate(
-    raw: &rawler::RawImage,
-    intermediate: rawler::imgop::develop::Intermediate,
-    target_cct_k: Option<f32>,
-) -> rawler::imgop::develop::Intermediate {
-    calibrate_with_gains_cct(raw, intermediate, None, target_cct_k)
-}
-
 /// Silvr: the white point [`calibrate`] adapts to for `wb`: none As shot,
 /// D65 (6504 K) otherwise.
 fn wb_target_cct(wb: &RawWhiteBalance) -> Option<f32> {
     (wb.mode != RawWhiteBalanceMode::AsShot).then_some(6504.0)
 }
 
-static RECONSTRUCT_WEIGHTS: [[f64; 5]; 5] = [
-    [1.0 / 8.0, 1.0 / 5.0, 1.0 / 4.0, 1.0 / 5.0, 1.0 / 8.0],
-    [1.0 / 5.0, 1.0 / 2.0, 1.0 / 1.0, 1.0 / 2.0, 1.0 / 5.0],
-    [1.0 / 4.0, 1.0 / 1.0, 0.0,       1.0 / 1.0, 1.0 / 4.0],
-    [1.0 / 5.0, 1.0 / 2.0, 1.0 / 1.0, 1.0 / 2.0, 1.0 / 5.0],
-    [1.0 / 8.0, 1.0 / 5.0, 1.0 / 4.0, 1.0 / 5.0, 1.0 / 8.0],
-];
-
-struct GainRowCache {
-    row_idx: usize,
-    row: Vec<[f32; 3]>,
-}
-
-impl GainRowCache {
-    fn new() -> Self {
-        Self { row_idx: usize::MAX, row: Vec::new() }
-    }
-}
-
-#[inline]
-fn row_has_hot(row: &[[f32; 3]], hot_threshold: f32) -> bool {
-    row.iter().any(|p| p[0].max(p[1]).max(p[2]) > hot_threshold)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_partial_clip_rows(
-    row_refs: &[&[[f32; 3]]],
-    center_row_idx: usize,
-    y: usize,
-    y_min: usize,
-    w: usize,
-    x: usize,
-    off_x: usize,
-    off_y: usize,
-    sampler: Option<&lens::ChannelGainSampler<'_>>,
-    gain_cache: Option<&[GainRowCache; 8]>,
-    center_gains: [f32; 3],
-) -> Option<[f32; 3]> {
-    let c_px = row_refs[center_row_idx][x];
-    let mut clipped = [false; 3];
-    let mut n_clip = 0usize;
-    let mut u = [0usize; 3];
-    let mut n_unclip = 0usize;
-    for c in 0..3 {
-        if c_px[c] > RAW_DESATURATE_FROM * center_gains[c] {
-            clipped[c] = true;
-            n_clip += 1;
-        } else {
-            u[n_unclip] = c;
-            n_unclip += 1;
-        }
-    }
-    if n_clip == 0 || n_unclip == 0 {
-        return None;
-    }
-    let unclip_pre_sum: f32 = (0..n_unclip).map(|i| c_px[u[i]] / center_gains[u[i]]).sum();
-    if unclip_pre_sum < 0.05 {
-        return None;
-    }
-
-    let mut acc = [0.0f64; 3];
-    let mut w_sum = 0.0f64;
-    let x0 = x.saturating_sub(2);
-    let x1 = (x + 2).min(w - 1);
-
-    for (r_idx, &n_row) in row_refs.iter().enumerate() {
-        let ny = y_min + r_idx;
-        let wy_idx = ny + 2 - y;
-        let n_gain_row = sampler
-            .zip(gain_cache)
-            .map(|(samp, cache)| cache[samp.row_index(ny + off_y) & 7].row.as_slice());
-        for nx in x0..=x1 {
-            if ny == y && nx == x {
-                continue;
-            }
-            let n_px = n_row[nx];
-            let n_gains = sampler
-                .zip(n_gain_row)
-                .and_then(|(samp, row)| row.get(samp.col_index(nx + off_x)).copied())
-                .unwrap_or([1.0; 3]);
-            let mut usable = true;
-            for c in 0..3 {
-                let hi_thresh = RAW_DESATURATE_FROM * n_gains[c];
-                if n_px[c] <= 1e-4 * n_gains[c]
-                    || n_px[c] > hi_thresh
-                    || (clipped[c] && n_px[c] < 0.25 * hi_thresh)
-                {
-                    usable = false;
-                    break;
-                }
-            }
-            if !usable {
-                continue;
-            }
-            let n_unclip_pre_sum: f32 = if n_unclip == 1 {
-                n_px[u[0]] / n_gains[u[0]]
-            } else {
-                n_px[u[0]] / n_gains[u[0]] + n_px[u[1]] / n_gains[u[1]]
-            };
-            if n_unclip_pre_sum < 0.05 {
-                continue;
-            }
-            let scale = unclip_pre_sum / n_unclip_pre_sum;
-            if !(1.0..=8.0).contains(&scale) {
-                continue;
-            }
-            if n_unclip == 2 {
-                let r0 = (c_px[u[0]] / center_gains[u[0]]) / (n_px[u[0]] / n_gains[u[0]]);
-                let r1 = (c_px[u[1]] / center_gains[u[1]]) / (n_px[u[1]] / n_gains[u[1]]);
-                if (r0 - r1).abs() > 0.35 * r0.max(r1) {
-                    continue;
-                }
-            }
-            if (clipped[0] && (n_px[0] / n_gains[0]) * scale * center_gains[0] < c_px[0] * 0.95)
-                || (clipped[1] && (n_px[1] / n_gains[1]) * scale * center_gains[1] < c_px[1] * 0.95)
-                || (clipped[2] && (n_px[2] / n_gains[2]) * scale * center_gains[2] < c_px[2] * 0.95)
-            {
-                continue;
-            }
-            let wx_idx = nx + 2 - x;
-            let weight = RECONSTRUCT_WEIGHTS[wy_idx][wx_idx];
-            let sw = (scale as f64) * weight;
-            for c in 0..3 {
-                if clipped[c] {
-                    acc[c] += f64::from(n_px[c] / n_gains[c]) * f64::from(center_gains[c]) * sw;
-                }
-            }
-            w_sum += weight;
-        }
-    }
-    if w_sum <= 0.0 {
-        return None;
-    }
-    let inv_w = 1.0 / w_sum;
-    let mut out = c_px;
-    for c in 0..3 {
-        if clipped[c] {
-            let rec = (acc[c] * inv_w) as f32;
-            let hi = c_px[c].max(center_gains[c]) * 8.0;
-            out[c] = rec.max(c_px[c]).min(hi);
-        }
-    }
-    Some(out)
-}
-
-#[cfg(test)]
-fn calibrate_with_gains(
+/// rawler 0.8's Calibrate step (camera RGB → linear sRGB through the
+/// camera's D65 matrix, Bradford-adapted when it has none), without its
+/// final `clip_euclidean_norm_avg`. That clip floored negative channels
+/// (colours outside sRGB) and rescaled every pixel with a channel above 1,
+/// whether or not the sensor had clipped there, so bright but unclipped
+/// highlights lost their linearity and saturation. Here the result stays
+/// linear and unclamped.
+///
+/// Three-colour data arrives white balanced, its highlights reconstructed
+/// (`highlights`). Four-colour sensors are balanced here and, as darktable
+/// does for them, clipped to the white the least-gained channel reaches,
+/// so a blown highlight turns white instead of the gains' colour.
+fn calibrate(
     raw: &rawler::RawImage,
     intermediate: rawler::imgop::develop::Intermediate,
-    gain_maps: Option<&lens::GainMaps>,
-) -> rawler::imgop::develop::Intermediate {
-    calibrate_with_gains_cct(raw, intermediate, gain_maps, None)
-}
-
-fn calibrate_with_gains_cct(
-    raw: &rawler::RawImage,
-    intermediate: rawler::imgop::develop::Intermediate,
-    gain_maps: Option<&lens::GainMaps>,
     target_cct_k: Option<f32>,
 ) -> rawler::imgop::develop::Intermediate {
     use rawler::imgop::develop::Intermediate;
+    let (_, cam2rgb) = camera_matrices_for_cct(raw, target_cct_k);
+    let develop = |cam: &[f32]| -> [f32; 3] {
+        let mut rgb = [0.0f32; 3];
+        for (c, &v) in cam.iter().enumerate() {
+            for (i, out) in rgb.iter_mut().enumerate() {
+                *out += cam2rgb[i][c] * v;
+            }
+        }
+        rgb
+    };
+    match intermediate {
+        Intermediate::ThreeColor(mut pixels) => {
+            pixels.data.par_iter_mut().for_each(|p| *p = develop(p));
+            Intermediate::ThreeColor(pixels)
+        }
+        Intermediate::FourColor(pixels) => {
+            let wb = raw.wb_coeffs.map(|v| if v.is_finite() && v > 0.0 { v } else { 1.0 });
+            let white = wb.iter().copied().fold(f32::INFINITY, f32::min);
+            let data = pixels
+                .data
+                .par_iter()
+                .map(|p| develop(&std::array::from_fn::<f32, 4, _>(|c| (p[c] * wb[c]).min(white))))
+                .collect();
+            Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(data, pixels.width, pixels.height))
+        }
+        mono @ Intermediate::Monochrome(_) => mono,
+    }
+}
+
+/// The camera's matrices: linear sRGB → camera RGB, rows normalised so
+/// white maps to white, and its pseudo-inverse.
+pub(crate) fn camera_matrices(raw: &rawler::RawImage) -> ([[f32; 3]; 4], [[f32; 4]; 3]) {
+    camera_matrices_for_cct(raw, None)
+}
+
+/// Silvr: [`camera_matrices`] with optional dual-illuminant mired interpolation to `target_cct_k`.
+pub(crate) fn camera_matrices_for_cct(
+    raw: &rawler::RawImage,
+    target_cct_k: Option<f32>,
+) -> ([[f32; 3]; 4], [[f32; 4]; 3]) {
     use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse};
-    use rawler::imgop::sensor::SensorType;
     use rawler::imgop::xyz::SRGB_TO_XYZ_D65;
-    use rawler::imgop::{Point, Rect};
-    use rawler::rawimage::RawPhotometricInterpretation;
     let matrix = raw
         .resolve_d65_color_matrix(target_cct_k)
         .unwrap_or_else(|| vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
@@ -817,261 +817,8 @@ fn calibrate_with_gains_cct(
     for (i, row) in matrix.chunks_exact(3).take(4).enumerate() {
         xyz2cam[i].copy_from_slice(row);
     }
-    let wb = if raw.wb_coeffs[0].is_nan() { [1.0; 4] } else { raw.wb_coeffs };
-    let cam2rgb = pseudo_inverse(normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65)));
-    let active = raw
-        .active_area
-        .unwrap_or_else(|| Rect::new(Point::new(0, 0), raw.dim()));
-    let crop = raw.crop_area.unwrap_or(active);
-    let (off_x, off_y) = (
-        crop.p.x.saturating_sub(active.p.x),
-        crop.p.y.saturating_sub(active.p.y),
-    );
-    let gain_layout = if raw.cpp >= 3 {
-        lens::ChannelGainLayout::MultiPlane(raw.cpp.min(4))
-    } else if let RawPhotometricInterpretation::Cfa(config) = &raw.photometric
-        && config.sensor == SensorType::Bayer
-        && config.cfa.width == 2
-        && config.cfa.height == 2
-        && config.cfa.is_rgb()
-    {
-        let shifted = config.cfa.shift(active.p.x, active.p.y);
-        lens::ChannelGainLayout::Bayer2x2([
-            shifted.color_at(0, 0) as u8,
-            shifted.color_at(0, 1) as u8,
-            shifted.color_at(1, 0) as u8,
-            shifted.color_at(1, 1) as u8,
-        ])
-    } else {
-        lens::ChannelGainLayout::SinglePlaneQuad
-    };
-    let hot_threshold = RAW_DESATURATE_FROM * gain_maps.map_or(1.0, |g| g.min_gain_floor(raw.cpp));
-    let luma = [0.2126f32, 0.7152, 0.0722];
-    let cam_to_rgb3 = |cam: &[f32; 3]| -> [f32; 3] {
-        let mut rgb = [0.0f32; 3];
-        for (c, &v) in cam.iter().enumerate() {
-            for (i, out) in rgb.iter_mut().enumerate() {
-                *out += cam2rgb[i][c] * v * wb[c];
-            }
-        }
-        rgb
-    };
-    let develop4 = |cam: &[f32; 4], ay: usize, ax: usize| -> [f32; 3] {
-        let mut rgb = [0.0f32; 3];
-        for (c, &v) in cam.iter().enumerate() {
-            for (i, out) in rgb.iter_mut().enumerate() {
-                *out += cam2rgb[i][c] * v * wb[c];
-            }
-        }
-        let raw_peak = cam[0].max(cam[1]).max(cam[2]).max(cam[3]);
-        if raw_peak > hot_threshold {
-            let gains = gain_maps
-                .map_or([1.0; 4], |g| g.channel_gains_at(ay, ax, active.d.w, active.d.h, gain_layout));
-            let peak = (cam[0] / gains[0])
-                .max(cam[1] / gains[1])
-                .max(cam[2] / gains[2])
-                .max(cam[3] / gains[3]);
-            let t = ((peak - RAW_DESATURATE_FROM) / (1.0 - RAW_DESATURATE_FROM)).clamp(0.0, 1.0);
-            if t > 0.0 {
-                let t = t * t * (3.0 - 2.0 * t);
-                let y = luma[0] * rgb[0] + luma[1] * rgb[1] + luma[2] * rgb[2];
-                rgb = rgb.map(|v| v + (y - v) * t);
-            }
-        }
-        rgb
-    };
-    match intermediate {
-        Intermediate::ThreeColor(mut pixels) => {
-            let w = pixels.width;
-            let h = if w > 0 { pixels.data.len() / w } else { 0 };
-            if w > 0 && h > 0 {
-                let sampler = gain_maps
-                    .map(|g| lens::ChannelGainSampler::new(g, active.d.w, active.d.h, gain_layout));
-                let n_threads = rayon::current_num_threads().max(1);
-                let chunk_rows = ((h + n_threads * 2 - 1) / (n_threads * 2)).clamp(32, 256);
-                let num_chunks = (h + chunk_rows - 1) / chunk_rows;
-                let seams: Vec<(Vec<[f32; 3]>, Vec<[f32; 3]>)> = (0..num_chunks)
-                    .map(|c| {
-                        let y0 = c * chunk_rows;
-                        let y1 = (y0 + chunk_rows).min(h);
-                        let top = if c > 0 {
-                            pixels.data[(y0 - 2) * w..y0 * w].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        let bot = if c + 1 < num_chunks {
-                            let b1 = (y1 + 2).min(h);
-                            pixels.data[y1 * w..b1 * w].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        (top, bot)
-                    })
-                    .collect();
-
-                pixels.data.par_chunks_mut(chunk_rows * w).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let chunk_h = chunk.len() / w;
-                    let y0 = chunk_idx * chunk_rows;
-                    let (ref top_seam, ref bot_seam) = seams[chunk_idx];
-                    let top_rows = top_seam.len() / w;
-                    let bot_rows = bot_seam.len() / w;
-
-                    let mut ring: [Vec<[f32; 3]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                    let mut gain_cache = sampler.as_ref().map(|_| [
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                        GainRowCache::new(),
-                    ]);
-                    let mut even_buf = Vec::new();
-                    let mut odd_buf = Vec::new();
-                    let mut row_gains = Vec::new();
-                    let mut row_diffs = Vec::new();
-
-                    let mut h_cur = row_has_hot(&chunk[0..w], hot_threshold);
-                    let mut h_p1 = if chunk_h > 1 { row_has_hot(&chunk[w..2 * w], hot_threshold) } else { false };
-
-                    for y_local in 0..chunk_h {
-                        let h_p2 = if y_local + 2 < chunk_h {
-                            row_has_hot(&chunk[(y_local + 2) * w..(y_local + 3) * w], hot_threshold)
-                        } else {
-                            false
-                        };
-                        let y = y0 + y_local;
-                        let ay = y + off_y;
-
-                        if h_cur || h_p1 || h_p2 {
-                            let r_slot = y_local % 3;
-                            if ring[r_slot].len() != w {
-                                ring[r_slot].resize(w, [0.0; 3]);
-                            }
-                            ring[r_slot].copy_from_slice(&chunk[y_local * w..(y_local + 1) * w]);
-                        }
-
-                        if !h_cur {
-                            let row = &mut chunk[y_local * w..(y_local + 1) * w];
-                            for p in row.iter_mut() {
-                                *p = cam_to_rgb3(p);
-                            }
-                        } else {
-                            if let (Some(samp), Some(cache)) = (sampler.as_ref(), gain_cache.as_mut()) {
-                                let rw = samp.row_width();
-                                let r_idx0 = samp.row_index(y.saturating_sub(2).saturating_add(off_y));
-                                let r_idx1 = samp.row_index((y + 2).min(h - 1).saturating_add(off_y));
-                                for r_idx in r_idx0..=r_idx1 {
-                                    let slot = &mut cache[r_idx & 7];
-                                    if slot.row_idx != r_idx {
-                                        if slot.row.len() != rw {
-                                            slot.row.resize(rw, [1.0; 3]);
-                                        }
-                                        samp.fill_row(r_idx, &mut slot.row, &mut even_buf, &mut odd_buf, &mut row_gains, &mut row_diffs);
-                                        slot.row_idx = r_idx;
-                                    }
-                                }
-                            }
-
-                            let (done_and_cur, after_cur) = chunk.split_at_mut((y_local + 1) * w);
-                            let out_row = &mut done_and_cur[y_local * w..(y_local + 1) * w];
-                            let ny_min = y.saturating_sub(2);
-                            let ny_max = (y + 2).min(h - 1);
-                            let mut row_refs: [&[[f32; 3]]; 5] = [&[], &[], &[], &[], &[]];
-                            let mut n_rows = 0usize;
-                            let mut center_idx = 0usize;
-                            for ny in ny_min..=ny_max {
-                                if ny == y {
-                                    center_idx = n_rows;
-                                }
-                                let r_slice: &[[f32; 3]] = if ny < y0 {
-                                    let ti = ny - (y0 - top_rows);
-                                    &top_seam[ti * w..(ti + 1) * w]
-                                } else if ny <= y {
-                                    let nl = ny - y0;
-                                    ring[nl % 3].as_slice()
-                                } else if ny - y0 < chunk_h {
-                                    let rem_i = ny - (y + 1);
-                                    &after_cur[rem_i * w..(rem_i + 1) * w]
-                                } else {
-                                    let bi = ny - (y0 + chunk_h);
-                                    debug_assert!(bi < bot_rows);
-                                    &bot_seam[bi * w..(bi + 1) * w]
-                                };
-                                row_refs[n_rows] = r_slice;
-                                n_rows += 1;
-                            }
-                            let center_gain_row = sampler
-                                .as_ref()
-                                .zip(gain_cache.as_ref())
-                                .map(|(samp, c)| c[samp.row_index(ay) & 7].row.as_slice());
-
-                            for (x, p) in out_row.iter_mut().enumerate() {
-                                let raw_peak = p[0].max(p[1]).max(p[2]);
-                                if raw_peak > hot_threshold {
-                                    let gains = sampler
-                                        .as_ref()
-                                        .zip(center_gain_row)
-                                        .and_then(|(samp, row)| row.get(samp.col_index(x + off_x)).copied())
-                                        .unwrap_or([1.0; 3]);
-                                    let peak = (p[0] / gains[0])
-                                        .max(p[1] / gains[1])
-                                        .max(p[2] / gains[2]);
-                                    if peak > RAW_DESATURATE_FROM {
-                                        if let Some(reconstructed) = reconstruct_partial_clip_rows(
-                                            &row_refs[..n_rows],
-                                            center_idx,
-                                            y,
-                                            ny_min,
-                                            w,
-                                            x,
-                                            off_x,
-                                            off_y,
-                                            sampler.as_ref(),
-                                            gain_cache.as_ref(),
-                                            gains,
-                                        ) {
-                                            *p = cam_to_rgb3(&reconstructed);
-                                            continue;
-                                        }
-                                        let mut rgb = cam_to_rgb3(p);
-                                        let t = ((peak - RAW_DESATURATE_FROM) / (1.0 - RAW_DESATURATE_FROM)).clamp(0.0, 1.0);
-                                        if t > 0.0 {
-                                            let t = t * t * (3.0 - 2.0 * t);
-                                            let y_luma = luma[0] * rgb[0] + luma[1] * rgb[1] + luma[2] * rgb[2];
-                                            rgb = rgb.map(|v| v + (y_luma - v) * t);
-                                        }
-                                        *p = rgb;
-                                        continue;
-                                    }
-                                }
-                                *p = cam_to_rgb3(p);
-                            }
-                        }
-
-                        h_cur = h_p1;
-                        h_p1 = h_p2;
-                    }
-                });
-            }
-            Intermediate::ThreeColor(pixels)
-        }
-        Intermediate::FourColor(pixels) => {
-            let w = pixels.width;
-            let data: Vec<[f32; 3]> = pixels
-                .data
-                .par_chunks_exact(w)
-                .enumerate()
-                .flat_map_iter(|(y, row)| {
-                    let ay = y + off_y;
-                    row.iter().enumerate().map(move |(x, p)| develop4(p, ay, x + off_x))
-                })
-                .collect();
-            Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(data, pixels.width, pixels.height))
-        }
-        mono @ Intermediate::Monochrome(_) => mono,
-    }
+    let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
+    (rgb2cam, pseudo_inverse(rgb2cam))
 }
 
 /// Convert rawler's developed output to RGB, unclamped. Monochrome is copied

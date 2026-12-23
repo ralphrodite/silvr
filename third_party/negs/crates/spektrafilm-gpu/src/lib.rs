@@ -287,6 +287,10 @@ pub enum ChainResult {
 /// DIR couplers, …) doesn't churn every callsite.
 pub struct FilmChainParams<'a> {
     pub image: &'a ImageBuf,
+    /// Optional 3×3 linear white-balance adjustment matrix applied per pixel
+    /// (`f64 -> f32`, matching `spektrafilm_io::apply_wb_pixel`) while
+    /// uploading `image` to the GPU, avoiding a full-resolution copy.
+    pub input_matrix: Option<[[f64; 3]; 3]>,
     /// The caller's name for `image`'s pixels, if it renders them again: a
     /// backend may keep them uploaded for the next chain with the same key.
     pub image_key: Option<u64>,
@@ -331,6 +335,10 @@ pub struct FilmChainParams<'a> {
     /// `viewing_illuminant` / `scan_normalization` / `scan_xyz_to_rgb` from
     /// the film's viewing illuminant). Mirrors the CPU `scan_film` path.
     pub scan_film: bool,
+    /// Optional direct lab-scanner pass (Frontier / Noritsu / Neutral). When
+    /// `Some`, printing is skipped and `lab_scan.wgsl` runs after the kept
+    /// film side (taking precedence over `scan_film`).
+    pub lab_scan: Option<LabScanGpuParams<'a>>,
     /// Optional halation pass — when `Some`, inserted on the raw film
     /// exposure buffer between hanatos2025 and log10.
     pub halation: Option<HalationGpuParams>,
@@ -381,6 +389,13 @@ pub struct FilmChainParams<'a> {
     /// when `enlarger_diffusion` is active so it can preserve the CPU
     /// print-stage ordering around preflash.
     pub print_exposure_scale: f64,
+    /// Dodging and burning (`spektrafilm_core::dodge_burn`): what each
+    /// pixel's light is multiplied by. On paper it multiplies the image's
+    /// exposure in print spectral, before the preflash is added; with no
+    /// paper (`scan_film` or `lab_scan`) the scan's linear light, before
+    /// glare and gamut compression. One value per pixel. Print side only: it
+    /// never changes the kept film side.
+    pub light_mask: Option<&'a [f32]>,
     /// Whether the final output should be sRGB-encoded (unclipped). The
     /// pipeline sets it only when the output space's curve is sRGB's and
     /// encodes other curves on the CPU.
@@ -389,6 +404,52 @@ pub struct FilmChainParams<'a> {
     /// space to itself, the identity up to ~1e-5 because colour's sRGB
     /// matrices are rounded (`RgbColourspace::rgb_to_rgb_self`).
     pub output_encode_matrix: [[f64; 3]; 3],
+}
+
+/// GPU inputs for the resident `lab_scan.wgsl` pass.
+#[derive(Debug, Clone, Copy)]
+pub struct LabScanGpuParams<'a> {
+    pub is_slide: bool,
+    pub is_bw: bool,
+    pub sat_in_film: bool,
+    pub has_color_lut: bool,
+    pub lut_rgba: &'a [f32],
+    pub lut_steps: u32,
+    pub lut_min: [f32; 3],
+    pub lut_inv: [f32; 3],
+    pub color_lut_rgba: &'a [f32],
+    pub color_lut_steps: u32,
+    pub color_lut_emax: f32,
+    pub total_offset: [f32; 3],
+    pub gamma: f32,
+    pub midtone_contrast: f32,
+    pub white: f32,
+    pub black: f32,
+    pub s_white: f32,
+    pub s_black: f32,
+    pub p_s: f32,
+    pub p_t: f32,
+    pub matrix: [[f32; 3]; 3],
+    pub shadow_tint: [f32; 3],
+    pub midtone_tint: [f32; 3],
+    pub highlight_tint: [f32; 3],
+    pub bw_tint: [f32; 3],
+    pub subtractive_sat: f32,
+    pub sat_damping: f32,
+    pub skin_protect: f32,
+    pub blue_protect: f32,
+    pub shadow_desat: f32,
+    pub highlight_desat: f32,
+    pub hypertone: f32,
+    pub guide: &'a [f32],
+    pub guide_w: u32,
+    pub guide_h: u32,
+    pub guide_mid: f32,
+    pub to_output: [[f32; 3]; 3],
+    pub full_w: u32,
+    pub full_h: u32,
+    pub tile_ox: u32,
+    pub tile_oy: u32,
 }
 
 impl FilmChainParams<'_> {
@@ -448,10 +509,21 @@ pub enum FrontPass<'a> {
     ConvertFilm(ConvertGpuParams),
 }
 
+/// Per-channel density-space crossover curve for `convert_film.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ConvertCastGpuChannel {
+    pub d_mid: f64,
+    pub a: f64,
+    pub b: f64,
+    pub u_lo: f64,
+    pub u_hi: f64,
+}
+
 /// The film converter (`spektrafilm_core::convert::FilmConverter`) as the
 /// convert front pass runs it: per pixel, `y = pretransform · rgb`, the
 /// analytic seed, then the box-bounded damped Gauss–Newton on the scan
-/// model `rgb = Σ_λ weight(λ) · 10^−(base(λ) + cmy · dye(λ))`. The same
+/// model `rgb = Σ_λ weight(λ) · 10^−(base(λ) + cmy · dye(λ))`, followed by
+/// optional 3-band crossover cast removal on R/B density. The same
 /// iteration and stopping rule as the CPU's f64 solve, in f32 (upstream's
 /// default precision).
 #[derive(Debug, Clone, PartialEq)]
@@ -468,6 +540,12 @@ pub struct ConvertGpuParams {
     pub dye_base: Vec<[f64; 4]>,
     /// Per kept wavelength: its light's share of the scan RGB, `M · illuminant · cmf / norm`.
     pub weights: Vec<[f64; 3]>,
+    /// Effective 3-band cast-removal scale (`cast_removal * confidence`; `0.0` disables).
+    pub cast_scale: f64,
+    /// Red/cyan layer crossover curve.
+    pub cast_r: ConvertCastGpuChannel,
+    /// Blue/yellow layer crossover curve.
+    pub cast_b: ConvertCastGpuChannel,
 }
 
 /// Pre-computed plan for the GPU-resident diffusion filter. The per-channel
@@ -583,6 +661,31 @@ pub struct GrainGpuParams {
     /// One shared noise field across all channels (B&W single emulsion)
     /// instead of independent per-channel RNG streams.
     pub monochrome: bool,
+    /// Overall grain strength multiplier (`1.0` = stock-accurate).
+    pub amount: f32,
+    /// Cross-channel grain coupling fraction in `[0, 1]`; `0` keeps the exact
+    /// upstream independent per-channel RNG streams. Ignored when `monochrome`.
+    pub luma_grain: f32,
+    /// Share of grain variance shifted into sparse neutral bright specks (`[0, 1]`).
+    pub sparkle: f32,
+    /// Mean sparkle speck count per pixel (`max(0.003 * pixel_um^2, 0.01)`).
+    pub sparkle_lam: f32,
+    /// Multi-scale grain clumping (`medium`, `coarse` delta cascade) before the
+    /// final pixel blur, when `clumping > 0`.
+    pub clump: Option<GrainClumpGpuParams>,
+}
+
+/// GPU parameters for multi-scale grain clumping (`clump_weights` evaluated
+/// once per channel on the CPU).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrainClumpGpuParams {
+    /// Medium band Gaussian σ in pixels (`sqrt(clump_range) * clump_sigma`).
+    pub medium_sigma_px: f32,
+    /// Additional Gaussian σ in pixels applied to the medium band to obtain
+    /// the coarse band (`sqrt(coarse_sigma^2 - medium_sigma^2)`).
+    pub coarse_step_sigma_px: f32,
+    /// Per-channel `[k_fine, k_medium, k_coarse]` weights (`[channel][band]`).
+    pub weights: [[f32; 3]; 3],
 }
 
 impl GrainGpuParams {

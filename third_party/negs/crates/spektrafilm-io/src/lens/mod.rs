@@ -16,9 +16,9 @@
 mod dng;
 mod vendor;
 
-pub(crate) use dng::{ChannelGainLayout, ChannelGainSampler, GainMaps};
+pub(crate) use dng::GainMaps;
 #[cfg(test)]
-pub(crate) use dng::parse_gain_maps;
+pub(crate) use dng::{ChannelGainLayout, ChannelGainSampler, parse_gain_maps};
 
 use std::path::Path;
 

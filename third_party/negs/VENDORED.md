@@ -1,12 +1,12 @@
 # Vendored negs
 
 - Source: https://github.com/noahhaasis/negs
-- Commit: `main` at `7127deb6` (0.21.0 plus `3badf8d`, 2026-11-30), with `25376c97` from
-  `release-0.20.3` (Athanor 2026 beta 2.1, not yet in a release). Every negs release is marked
-  prerelease. Merged into Silvr's copy on 2026-12-01; the copy before it was `ecdd8550`
-  (2026-11-05, between 0.13.0 and 0.14.0).
+- Commit: `v0.22.1` (`f822008f`, 2026-12-22). Every negs release is marked prerelease. Merged into
+  Silvr's copy on 2026-12-23; the copy before it was `7127deb6` (0.21.0 plus `3badf8d` and
+  `25376c97`, merged 2026-12-01).
 - License: GPL-3.0-only (`LICENSE`); profiles and tables CC BY-SA 4.0 (`data/*_LICENSE.txt`,
-  `data/CHANGELOG.txt`).
+  `data/CHANGELOG.txt`); bundled scanner tables (`data/scanners/`) and darktable highlight
+  reconstruction (`crates/spektrafilm-io/src/highlights.rs`) GPL-3.0.
 
 Copied: the workspace manifest and lockfile, the engine crates (`core`, `gpu`, `math`,
 `model`, `io`, `native`, `shaders`), `vendor/rawler` and `data/`.
@@ -54,16 +54,15 @@ Silvr's engine modifications, made here directly:
   dual-illuminant matrix interpolated by mired (`vendor/rawler/src/rawimage.rs`
   `resolve_d65_color_matrix`, `chromatic_adaption.rs`, `imgop/develop.rs`), and `calibrate`
   adapting to D65 for any white balance but As shot (`wb_target_cct`). Upstream's DNG
-  `AnalogBalance` correction (0.20.3) is kept on top.
+  `AnalogBalance` correction (0.20.3) and deferred WB source reuse (0.22.1) are kept on top.
 - **DNG lens shading:** `spektrafilm-io/src/lens/{mod.rs,dng.rs,tests.rs}` and `src/lib.rs`
-  apply `OpcodeList2` `GainMap`s to linearised sensor data before demosaic when
-  `io.lens_correction.enabled`, keeping `keep_vignette` percent of the light falloff
-  (`GainMaps::keeping_falloff`) and normalising highlight headroom against the corner gain
-  (`calibrate_with_gains_cct`). Upstream added its own `GainMap` support in 0.20.2
-  (`src/gain_map.rs`, applied unconditionally). Silvr's develops use Silvr's
-  (`develop_rawler_with` passes no upstream maps, `develop_decoded_full` takes one or the
-  other, never both); upstream's still runs on the bounded decode paths, which Silvr doesn't use.
-- **JPEG:** `spektrafilm-io/src/jpeg_fast.rs`, a parallel strip encoder `save.rs` uses for JPEGs.
+  honour `io.lens_correction.enabled` and `keep_vignette` percent of light falloff
+  (`GainMaps::keeping_falloff`), converting the resulting `OpcodeList2` `GainMap`s into
+  upstream's `gain_map::GainMap` entries (`GainMaps::to_gain_maps`) so upstream's pre-demosaic
+  highlight reconstruction (`src/highlights.rs`) detects clipping before GainMaps and maps are
+  never applied twice.
+- **JPEG:** `spektrafilm-io/src/jpeg_fast.rs`, a parallel strip encoder `save.rs` uses for JPEGs
+  (writing 300 DPI JFIF metadata to match upstream v0.22.1).
 - **GPU film chain, tuned on the Mali-G720** (`spektrafilm-gpu/src/wgpu_backend.rs` and
   `spektrafilm-shaders/wgsl`):
   - `H6` reduced-resolution broad blurs (`downsample_area.wgsl`, `upsample_bilinear_add.wgsl`,
@@ -90,6 +89,9 @@ Silvr's engine modifications, made here directly:
       brightness reference) and not by a new source (`spektrafilm-core/tests/glare_cache.rs`).
   - `SPEKTRAFILM_POOL_MIB` overrides the image pool's budget (64 MiB on Android), for timing
     runs.
+- **CPU backend BLAS safety** (`spektrafilm-gpu/src/cpu_backend.rs`): serialises concurrent
+  `cblas::dgemm` calls via a `Mutex` on macOS/Linux so concurrent threads (e.g. parallel tests)
+  cannot corrupt OpenBLAS/Accelerate internal scratch buffers.
 - **Grain seed** (`spektrafilm-core/src/{params.rs,grain.rs}`, `spektrafilm-model/src/grain.rs`):
   `film_render.grain.seed` (default 0) picks the grain pattern, mixed through `seed_offset`
   into the GPU `base_seed` and every CPU stream seed; seed 0 is upstream's grain. A video

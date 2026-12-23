@@ -62,6 +62,49 @@ pub(crate) struct GainMap {
     gains: Vec<f32>,
 }
 
+impl GainMap {
+    /// Silvr: builds a List2 [`GainMap`] from a `lens::GainMaps` entry (e.g. after `keeping_falloff`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_list2(
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+        plane: usize,
+        planes: usize,
+        row_pitch: usize,
+        col_pitch: usize,
+        points_v: usize,
+        points_h: usize,
+        spacing_v: f64,
+        spacing_h: f64,
+        origin_v: f64,
+        origin_h: f64,
+        map_planes: usize,
+        gains: Vec<f32>,
+    ) -> Self {
+        Self {
+            stage: OpcodeStage::List2,
+            top,
+            left,
+            bottom,
+            right,
+            plane,
+            planes,
+            row_pitch,
+            col_pitch,
+            points_v,
+            points_h,
+            spacing_v,
+            spacing_h,
+            origin_v,
+            origin_h,
+            map_planes,
+            gains,
+        }
+    }
+}
+
 /// Read all valid `GainMap` opcodes from a DNG's `OpcodeList2` and
 /// `OpcodeList3` tags.
 ///

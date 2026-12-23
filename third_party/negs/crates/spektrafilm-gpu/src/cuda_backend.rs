@@ -2434,13 +2434,27 @@ impl CudaBackend {
         p: &FilmChainParams<'_>,
     ) -> Result<Option<ImageBuf>, Box<dyn std::error::Error + Send + Sync>> {
         // TODO(ticket 33): a CUDA convert kernel. Until then a scanned
-        // negative renders per stage, its conversion on the CPU.
-        if matches!(p.front, FrontPass::ConvertFilm(_)) {
+        // negative or lab scan renders per stage on the CPU.
+        if matches!(p.front, FrontPass::ConvertFilm(_)) || p.lab_scan.is_some() {
             return Ok(None);
         }
         let image = p.image;
         let n_pixels = image.pixel_count() as u32;
-        let input_f32 = scalars_to_f32(&image.data);
+        let input_f32 = if let Some(m) = p.input_matrix {
+            use rayon::prelude::*;
+            use spektrafilm_math::precision::to_f32;
+            let mut out = vec![0.0f32; image.data.len()];
+            out.par_chunks_exact_mut(3)
+                .zip(image.data.par_chunks_exact(3))
+                .for_each(|(dst, px)| {
+                    let v = [f64::from(to_f32(px[0])), f64::from(to_f32(px[1])), f64::from(to_f32(px[2]))];
+                    let rgb = m.map(|r| r.iter().zip(v).map(|(a, b)| a * b).sum::<f64>() as f32);
+                    dst.copy_from_slice(&rgb);
+                });
+            std::borrow::Cow::Owned(out)
+        } else {
+            scalars_to_f32(&image.data)
+        };
         let mut buf_a = self.stream.clone_htod(input_f32.as_ref())?;
         let mut buf_b = self.alloc_f32(n_pixels as usize * 3)?;
 
@@ -2815,9 +2829,16 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn try_run_film_chain(&self, params: &FilmChainParams<'_>) -> Option<ImageBuf> {
-        // TODO(cuda): colour noise reduction isn't in the CUDA chain yet; the
-        // per-stage path renders it (on the CPU) instead.
-        if params.chroma_denoise.is_some() {
+        // TODO(cuda): colour noise reduction, lab scan, dodging and burning,
+        // and grain luma/clumping mods aren't in the CUDA chain yet; the
+        // per-stage path renders them (on the CPU) instead.
+        if params.chroma_denoise.is_some()
+            || params.lab_scan.is_some()
+            || params.light_mask.is_some()
+            || params.grain.as_ref().is_some_and(|g| {
+                g.amount != 1.0 || g.luma_grain > 0.0 || g.sparkle > 0.0 || g.clump.is_some()
+            })
+        {
             return None;
         }
         match self.run_film_chain_resident(params) {

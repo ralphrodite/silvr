@@ -48,26 +48,33 @@ fn dgemm_blas(
     assert_eq!(a.len(), m * k, "dgemm_blas: a.len() != m*k");
     assert_eq!(c.len(), m * n, "dgemm_blas: c.len() != m*n");
     #[cfg(not(any(target_os = "windows", target_os = "android", target_arch = "wasm32")))]
-    unsafe {
-        cblas::dgemm(
-            cblas::Layout::RowMajor,
-            cblas::Transpose::None,
-            match trans_b {
-                Transpose::None => cblas::Transpose::None,
-                Transpose::Ordinary => cblas::Transpose::Ordinary,
-            },
-            m as i32,
-            n as i32,
-            k as i32,
-            1.0,
-            a,
-            k as i32,
-            b,
-            ldb,
-            0.0,
-            c,
-            n as i32,
-        );
+    {
+        // Neither macOS Accelerate nor Linux pthread OpenBLAS is safe to enter
+        // concurrently from multiple threads; serialise across callers while
+        // letting BLAS parallelise internally.
+        static BLAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = BLAS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            cblas::dgemm(
+                cblas::Layout::RowMajor,
+                cblas::Transpose::None,
+                match trans_b {
+                    Transpose::None => cblas::Transpose::None,
+                    Transpose::Ordinary => cblas::Transpose::Ordinary,
+                },
+                m as i32,
+                n as i32,
+                k as i32,
+                1.0,
+                a,
+                k as i32,
+                b,
+                ldb,
+                0.0,
+                c,
+                n as i32,
+            );
+        }
     }
     #[cfg(any(target_os = "windows", target_os = "android", target_arch = "wasm32"))]
     {

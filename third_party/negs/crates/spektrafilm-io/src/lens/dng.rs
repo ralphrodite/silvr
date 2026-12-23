@@ -11,9 +11,12 @@
 
 use rawler::decoders::WellKnownIFD;
 use rawler::formats::tiff::Value;
+#[cfg(test)]
 use rawler::imgop::{Point, Rect};
+#[cfg(test)]
 use rawler::rawimage::RawImageData;
 use rawler::rawsource::RawSource;
+#[cfg(test)]
 use rayon::prelude::*;
 
 use super::{Area, Model, Profile, Source};
@@ -296,6 +299,7 @@ fn gain_map(b: &[u8]) -> Option<GainMap> {
     })
 }
 
+#[cfg(test)]
 impl GainMap {
     pub fn gain_at(&self, r: usize, c: usize, active_w: usize, active_h: usize, mp: usize) -> f32 {
         let v_rel = r as f64 / active_h.max(1) as f64;
@@ -360,6 +364,8 @@ impl GainMap {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChannelGainLayout {
     Bayer2x2([u8; 4]),
@@ -367,6 +373,7 @@ pub(crate) enum ChannelGainLayout {
     SinglePlaneQuad,
 }
 
+#[cfg(test)]
 fn fill_row_gains(
     map: &GainMap,
     iv: usize,
@@ -394,6 +401,7 @@ fn fill_row_gains(
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ChannelGainSampler<'a> {
     maps: &'a GainMaps,
     active_w: usize,
@@ -402,6 +410,8 @@ pub(crate) struct ChannelGainSampler<'a> {
     col_luts: Vec<Vec<(usize, f32)>>,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl<'a> ChannelGainSampler<'a> {
     pub(crate) fn new(
         maps: &'a GainMaps,
@@ -646,6 +656,7 @@ impl GainMaps {
     }
 
     /// Apply all `GainMap` opcodes in order to linearised floating-point sensor data.
+    #[cfg(test)]
     pub fn apply_raw(&self, raw: &mut rawler::RawImage) {
         let active = raw
             .active_area
@@ -734,6 +745,7 @@ impl GainMaps {
 
     /// Lower bound on any gain applied across active planes, used to gate highlight protection
     /// safely even when a GainMap attenuates pixels (`gain < 1.0`).
+    #[cfg(test)]
     pub(crate) fn min_gain_floor(&self, cpp: usize) -> f32 {
         let mut floor = 1.0f32;
         for map in &self.0 {
@@ -749,6 +761,7 @@ impl GainMaps {
     }
 
     /// Per-channel effective GainMap gain at active-area coordinates `(r, c)`.
+    #[cfg(test)]
     pub(crate) fn channel_gains_at(
         &self,
         r: usize,
@@ -816,6 +829,7 @@ impl GainMaps {
     }
 
     /// Minimum gain across the 2×2 Bayer quad containing `(r, c)` in active-area coordinates.
+    #[cfg(test)]
     pub fn min_gain_at(&self, r: usize, c: usize, active_w: usize, active_h: usize) -> f32 {
         let r0 = r & !1;
         let r1 = (r0 + 1).min(active_h.saturating_sub(1));
@@ -841,5 +855,33 @@ impl GainMaps {
             }
         }
         if min_g.is_finite() { min_g.max(1e-6) } else { 1.0 }
+    }
+
+    /// Converts these List2 gain maps into `crate::gain_map::GainMap` entries so upstream's
+    /// pre-demosaic highlight reconstruction and gain application see Silvr's `keep_vignette` maps.
+    pub(crate) fn to_gain_maps(&self) -> Vec<crate::gain_map::GainMap> {
+        self.0
+            .iter()
+            .map(|m| {
+                crate::gain_map::GainMap::new_list2(
+                    m.top,
+                    m.left,
+                    m.bottom,
+                    m.right,
+                    m.plane,
+                    m.planes,
+                    m.row_pitch,
+                    m.col_pitch,
+                    m.map_points_v,
+                    m.map_points_h,
+                    m.map_spacing_v,
+                    m.map_spacing_h,
+                    m.map_origin_v,
+                    m.map_origin_h,
+                    m.map_planes,
+                    m.gains.clone(),
+                )
+            })
+            .collect()
     }
 }

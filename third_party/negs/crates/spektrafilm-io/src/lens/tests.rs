@@ -307,8 +307,8 @@ fn dng_gain_maps_scale_four_bayer_planes_and_preserve_unclipped_corner_saturatio
     use rawler::{
         RawImage,
         decoders::Camera,
-        imgop::{develop::Intermediate, xyz::Illuminant},
-        pixarray::{Color2D, PixU16},
+        imgop::xyz::Illuminant,
+        pixarray::PixU16,
         rawimage::{BlackLevel, RawImageData, RawPhotometricInterpretation, WhiteLevel},
     };
 
@@ -351,37 +351,10 @@ fn dng_gain_maps_scale_four_bayer_planes_and_preserve_unclipped_corner_saturatio
     // Pixel (0,0) is B at v_rel=0.0, h_rel=0.0 -> gain 2.0 exactly
     assert!((scaled[0] - 0.50).abs() < 1e-6);
 
-    // Check desaturation guard in calibrate_with_gains:
-    // At corner (0,0), min_gain >= 2.0 (at (0,0) quad min is ~1.5-2.0):
-    // Compute exact min_gain_at(0, 0, 4, 4) and construct an unclipped corner pixel with camera value 0.5 * min_gain
-    // (above RAW_DESATURATE_FROM=0.85 post-GainMap, but 0.5 pre-GainMap) vs clipped 1.0 * min_gain.
     let mg = maps.min_gain_at(0, 0, 4, 4);
     assert!(mg > 1.5, "expected corner min_gain > 1.5, got {mg}");
-    let unclipped_boosted = [0.6 * mg, 0.1, 0.1];
-    let clipped_boosted = [1.0 * mg, 0.1, 0.1];
-    let img = Intermediate::ThreeColor(Color2D::new_with(
-        vec![unclipped_boosted, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]],
-        2,
-        2,
-    ));
-    let out_unclipped = match crate::calibrate_with_gains(&raw, img, Some(&maps)) {
-        Intermediate::ThreeColor(c) => c.data[0],
-        _ => unreachable!(),
-    };
-    // Pre-gain peak is 0.6 < 0.85, so no neutral blending should happen: R must remain dominant over G/B.
-    assert!(out_unclipped[0] > out_unclipped[1] + 0.5, "unclipped corner desaturated: {out_unclipped:?}");
-
-    let img_clipped = Intermediate::ThreeColor(Color2D::new_with(
-        vec![clipped_boosted, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]],
-        2,
-        2,
-    ));
-    let out_clipped = match crate::calibrate_with_gains(&raw, img_clipped, Some(&maps)) {
-        Intermediate::ThreeColor(c) => c.data[0],
-        _ => unreachable!(),
-    };
-    // Pre-gain peak is 1.0 -> t = 1.0 -> fully neutralised (R == G == B).
-    assert!((out_clipped[0] - out_clipped[1]).abs() < 1e-4 && (out_clipped[1] - out_clipped[2]).abs() < 1e-4, "clipped corner not desaturated: {out_clipped:?}");
+    let gm_list = maps.to_gain_maps();
+    assert_eq!(gm_list.len(), 4);
 }
 
 #[test]
@@ -516,16 +489,17 @@ fn dng_bayer_gain_maps_preserve_unclipped_color_under_cra_shading() {
         RawImage,
         cfa::{CFA, PlaneColor},
         decoders::Camera,
-        imgop::{develop::Intermediate, xyz::Illuminant},
-        pixarray::{Color2D, PixU16},
+        imgop::xyz::Illuminant,
+        pixarray::PixU16,
         rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
     };
 
+    let (w, h) = (10usize, 10usize);
     let bytes = opcode_list(&[
-        (9, gain_map_body(0, 0, 6, 6, 2, 2, &[1.8; 4])), // B at (0,0)
-        (9, gain_map_body(0, 1, 6, 6, 2, 2, &[2.2; 4])), // G at (0,1)
-        (9, gain_map_body(1, 0, 6, 6, 2, 2, &[2.2; 4])), // G at (1,0)
-        (9, gain_map_body(1, 1, 6, 6, 2, 2, &[2.8; 4])), // R at (1,1)
+        (9, gain_map_body(0, 0, h as u32, w as u32, 2, 2, &[1.8; 4])), // B at (0,0)
+        (9, gain_map_body(0, 1, h as u32, w as u32, 2, 2, &[2.2; 4])), // G at (0,1)
+        (9, gain_map_body(1, 0, h as u32, w as u32, 2, 2, &[2.2; 4])), // G at (1,0)
+        (9, gain_map_body(1, 1, h as u32, w as u32, 2, 2, &[2.8; 4])), // R at (1,1)
     ]);
     let maps = parse_gain_maps(&bytes).unwrap();
 
@@ -537,9 +511,29 @@ fn dng_bayer_gain_maps_preserve_unclipped_color_under_cra_shading() {
         srgb_to_cam[2][0], srgb_to_cam[2][1], srgb_to_cam[2][2],
     ]);
     let config = CFAConfig::new(&CFA::new("BGGR"), &PlaneColor::new("RGB"));
+    // Pre-gain [0.70, 0.75, 0.75] is unclipped on all 3 channels; after CRA GainMaps (2.8, 2.2, 1.8)
+    // Unclipped patch around (5,5) on a midtone background (avoiding a >=64-pixel flat spike at
+    // 0.75 that clip_level() reads as sensor saturation): R reaches 1.96 (> 1.0), which must stay
+    // colored because clipping is checked before GainMaps.
+    let u = |v: f32| (v * 65535.0).round() as u16;
+    let mut data = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let bright = (3..8).contains(&y) && (3..8).contains(&x);
+            data[y * w + x] = if bright {
+                match (y & 1, x & 1) {
+                    (0, 0) => u(0.75), // B
+                    (1, 1) => u(0.70), // R
+                    _ => u(0.75),      // G
+                }
+            } else {
+                u(0.35)
+            };
+        }
+    }
     let raw = RawImage::new(
         cam,
-        PixU16::new_with(vec![0u16; 36], 6, 6),
+        PixU16::new_with(data, w, h),
         1,
         [1.0; 4],
         RawPhotometricInterpretation::Cfa(config),
@@ -547,22 +541,10 @@ fn dng_bayer_gain_maps_preserve_unclipped_color_under_cra_shading() {
         Some(WhiteLevel::new_bits(16, 1)),
         false,
     );
-
-    // Pre-gain [0.70, 0.75, 0.75] is unclipped on all 3 channels; after CRA GainMaps (2.8, 2.2, 1.8)
-    // R reaches 1.96 (> 1.8 = old scalar min_gain), which previously collapsed the sky/surface to grey.
-    let unclipped_corner = [2.8 * 0.70, 2.2 * 0.75, 1.8 * 0.75];
-    let clipped_corner = [2.8 * 1.00, 2.2 * 1.00, 1.8 * 1.00];
-    let mut pixels = vec![[1.12, 1.10, 0.90]; 36]; // pre-gain [0.40, 0.50, 0.50]
-    pixels[0] = unclipped_corner;
-    pixels[5] = clipped_corner;
-    let out = match crate::calibrate_with_gains(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, 6, 6)), Some(&maps)) {
-        Intermediate::ThreeColor(c) => c,
-        _ => unreachable!(),
-    };
-    let u = out.data[0];
-    assert!(u[0] > u[2] + 0.55, "unclipped Bayer CRA corner desaturated: {u:?}");
-    let c = out.data[5];
-    assert!((c[0] - c[1]).abs() < 1e-4 && (c[1] - c[2]).abs() < 1e-4, "clipped corner not neutralized: {c:?}");
+    let out = crate::develop_decoded_with(raw, crate::RawWhiteBalance::default(), crate::XTransDemosaic::default(), &maps.to_gain_maps()).unwrap();
+    let idx = (5 * w + 5) * 3;
+    let px = [out.data[idx] as f32, out.data[idx + 1] as f32, out.data[idx + 2] as f32];
+    assert!(px[0] > px[2] + 0.50, "unclipped Bayer CRA corner desaturated: {px:?}");
 }
 
 #[test]
@@ -570,18 +552,19 @@ fn dng_linear_raw_gain_maps_separate_three_planes() {
     use rawler::{
         RawImage,
         decoders::Camera,
-        imgop::{develop::Intermediate, xyz::Illuminant},
-        pixarray::{Color2D, PixU16},
+        imgop::xyz::Illuminant,
+        pixarray::PixU16,
         rawimage::{BlackLevel, RawImageData, RawPhotometricInterpretation, WhiteLevel},
     };
 
+    let (w, h) = (10usize, 10usize);
     let separate = opcode_list(&[
-        (9, gain_map_body_planes(0, 0, 4, 4, 0, 1, 1, 1, 2, 2, 1, &[2.5; 4])),
-        (9, gain_map_body_planes(0, 0, 4, 4, 1, 1, 1, 1, 2, 2, 1, &[1.8; 4])),
-        (9, gain_map_body_planes(0, 0, 4, 4, 2, 1, 1, 1, 2, 2, 1, &[1.2; 4])),
+        (9, gain_map_body_planes(0, 0, h as u32, w as u32, 0, 1, 1, 1, 2, 2, 1, &[2.5; 4])),
+        (9, gain_map_body_planes(0, 0, h as u32, w as u32, 1, 1, 1, 1, 2, 2, 1, &[1.8; 4])),
+        (9, gain_map_body_planes(0, 0, h as u32, w as u32, 2, 1, 1, 1, 2, 2, 1, &[1.2; 4])),
     ]);
     let combined = opcode_list(&[
-        (9, gain_map_body_planes(0, 0, 4, 4, 0, 3, 1, 1, 2, 2, 3, &[2.5, 1.8, 1.2, 2.5, 1.8, 1.2, 2.5, 1.8, 1.2, 2.5, 1.8, 1.2])),
+        (9, gain_map_body_planes(0, 0, h as u32, w as u32, 0, 3, 1, 1, 2, 2, 3, &[2.5, 1.8, 1.2, 2.5, 1.8, 1.2, 2.5, 1.8, 1.2, 2.5, 1.8, 1.2])),
     ]);
 
     let srgb_to_cam = rawler::imgop::matrix::pseudo_inverse(rawler::imgop::xyz::SRGB_TO_XYZ_D65);
@@ -591,11 +574,12 @@ fn dng_linear_raw_gain_maps_separate_three_planes() {
         srgb_to_cam[1][0], srgb_to_cam[1][1], srgb_to_cam[1][2],
         srgb_to_cam[2][0], srgb_to_cam[2][1], srgb_to_cam[2][2],
     ]);
+    let u = |v: f32| (v * 65535.0).round() as u16;
     for bytes in [separate, combined] {
         let maps = parse_gain_maps(&bytes).unwrap();
         let mut raw = RawImage::new(
             cam.clone(),
-            PixU16::new_with(vec![0u16; 48], 12, 4),
+            PixU16::new_with(vec![0u16; w * h * 3], w * 3, h),
             3,
             [1.0; 4],
             RawPhotometricInterpretation::LinearRaw,
@@ -603,26 +587,33 @@ fn dng_linear_raw_gain_maps_separate_three_planes() {
             Some(WhiteLevel::new_bits(16, 3)),
             false,
         );
-        raw.data = RawImageData::Float([0.2f32; 48].to_vec());
+        raw.data = RawImageData::Float(vec![0.2f32; w * h * 3]);
         maps.apply_raw(&mut raw);
         let RawImageData::Float(ref scaled) = raw.data else { unreachable!() };
         assert!((scaled[0] - 0.50).abs() < 1e-5 && (scaled[1] - 0.36).abs() < 1e-5 && (scaled[2] - 0.24).abs() < 1e-5);
 
-        // Pre-gain [0.70, 0.75, 0.75] -> post-gain [1.75, 1.35, 0.90] stays unclipped and colored.
-        // Pre-gain [1.00, 1.00, 1.00] -> post-gain [2.50, 1.80, 1.20] neutralizes completely.
-        let mut pixels = vec![[1.25, 0.90, 0.60]; 16];
-        pixels[0] = [2.5 * 0.70, 1.8 * 0.75, 1.2 * 0.75];
-        pixels[3] = [2.5, 1.8, 1.2];
-        let out = match crate::calibrate_with_gains(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, 4, 4)), Some(&maps)) {
-            Intermediate::ThreeColor(c) => c,
-            _ => unreachable!(),
-        };
-        assert!(out.data[0][0] > out.data[0][2] + 0.75, "LinearRaw unclipped pixel lost chroma: {:?}", out.data[0]);
-        assert!(
-            (out.data[3][0] - out.data[3][1]).abs() < 1e-4 && (out.data[3][1] - out.data[3][2]).abs() < 1e-4,
-            "LinearRaw clipped pixel did not neutralize: {:?}",
-            out.data[3]
+        // Pre-gain [0.70, 0.75, 0.75] at (0,0) on a midtone background (avoiding a flat >=64-pixel
+        // clip spike at 0.75) -> post-gain [1.75, 1.35, 0.90] stays unclipped and colored.
+        let mut data = Vec::with_capacity(w * h * 3);
+        for i in 0..w * h {
+            if i < 16 {
+                data.extend_from_slice(&[u(0.70), u(0.75), u(0.75)]);
+            } else {
+                data.extend_from_slice(&[u(0.30), u(0.30), u(0.30)]);
+            }
+        }
+        let raw_dev = RawImage::new(
+            cam.clone(),
+            PixU16::new_with(data, w * 3, h),
+            3,
+            [1.0; 4],
+            RawPhotometricInterpretation::LinearRaw,
+            Some(BlackLevel::zero(1, 1, 3)),
+            Some(WhiteLevel::new_bits(16, 3)),
+            false,
         );
+        let out = crate::develop_decoded_with(raw_dev, crate::RawWhiteBalance::default(), crate::XTransDemosaic::default(), &maps.to_gain_maps()).unwrap();
+        assert!(out.data[0] as f32 > out.data[2] as f32 + 0.75, "LinearRaw unclipped pixel lost chroma: {:?}", &out.data[0..3]);
     }
 }
 
@@ -631,16 +622,17 @@ fn dng_gain_maps_below_one_attenuate_and_reject_non_finite() {
     use rawler::{
         RawImage,
         decoders::Camera,
-        imgop::{develop::Intermediate, xyz::Illuminant},
-        pixarray::{Color2D, PixU16},
+        imgop::xyz::Illuminant,
+        pixarray::PixU16,
         rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel},
     };
 
     assert!(parse_gain_maps(&opcode_list(&[(9, gain_map_body_planes(0, 0, 4, 4, 0, 1, 1, 1, 2, 2, 1, &[f32::NAN; 4]))])).is_none());
     assert!(parse_gain_maps(&opcode_list(&[(9, gain_map_body_planes(0, 0, 4, 4, 0, 1, 1, 1, 2, 2, 1, &[f32::INFINITY; 4]))])).is_none());
 
+    let (w, h) = (24usize, 24usize);
     let bytes = opcode_list(&[
-        (9, gain_map_body_planes(0, 0, 4, 4, 0, 3, 1, 1, 2, 2, 3, &[0.5; 12])),
+        (9, gain_map_body_planes(0, 0, h as u32, w as u32, 0, 3, 1, 1, 2, 2, 3, &[0.5; 12])),
     ]);
     let maps = parse_gain_maps(&bytes).unwrap();
     assert!((maps.min_gain_floor(3) - 0.5).abs() < 1e-5);
@@ -652,9 +644,26 @@ fn dng_gain_maps_below_one_attenuate_and_reject_non_finite() {
         srgb_to_cam[1][0], srgb_to_cam[1][1], srgb_to_cam[1][2],
         srgb_to_cam[2][0], srgb_to_cam[2][1], srgb_to_cam[2][2],
     ]);
+    let u = |v: f32| (v * 65535.0).round() as u16;
+    // Pre-gain [1.0, 0.72, 0.48] -> post-gain [0.50, 0.36, 0.24] under 0.5x attenuation:
+    // clipping is detected BEFORE GainMaps, so inpaint-opposed reconstructs R above 0.52.
+    // Shoulder sits below SPIKE_FLOOR (0.75) and the 4x4 patch gives > MIN_SAMPLES_LINEAR (30) border samples.
+    let mut data = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let px = if y == 0 && x == 0 {
+                [u(1.0), u(1.0), u(1.0)]
+            } else if (10..14).contains(&y) && (10..14).contains(&x) {
+                [u(1.0), u(0.72), u(0.48)]
+            } else {
+                [u(0.72), u(0.30), u(0.20)]
+            };
+            data.extend_from_slice(&px);
+        }
+    }
     let raw = RawImage::new(
         cam,
-        PixU16::new_with(vec![0u16; 48], 12, 4),
+        PixU16::new_with(data, w * 3, h),
         3,
         [1.0; 4],
         RawPhotometricInterpretation::LinearRaw,
@@ -662,28 +671,20 @@ fn dng_gain_maps_below_one_attenuate_and_reject_non_finite() {
         Some(WhiteLevel::new_bits(16, 3)),
         false,
     );
-
-    // Pre-gain [1.0, 1.0, 1.0] becomes post-gain [0.5, 0.5, 0.5] under 0.5x attenuation:
-    // below 0.85 post-gain, yet must still be caught as clipped and neutralized.
-    // Pre-gain [1.0 (clipped from 1.2), 0.56, 0.336] -> post-gain [0.50, 0.28, 0.168] surrounded
-    // by unclipped warm shoulder [0.80, 0.37333, 0.224] -> post [0.40, 0.18667, 0.112] (scale=1.5)
-    // must reconstruct R above 0.50 -> ~0.60 instead of collapsing to neutral grey.
-    let mut pixels = vec![[0.40, 0.186_67, 0.112]; 16];
-    pixels[0] = [0.50, 0.50, 0.50];
-    pixels[1 * 4 + 2] = [0.50, 0.28, 0.168]; // partially clipped in R only
-    let out = match crate::calibrate_with_gains(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels, 4, 4)), Some(&maps)) {
-        Intermediate::ThreeColor(c) => c,
-        _ => unreachable!(),
+    let out = crate::develop_decoded_with(raw, crate::RawWhiteBalance::default(), crate::XTransDemosaic::default(), &maps.to_gain_maps()).unwrap();
+    let at = |x: usize, y: usize| -> [f32; 3] {
+        let i = (y * w + x) * 3;
+        [out.data[i] as f32, out.data[i + 1] as f32, out.data[i + 2] as f32]
     };
+    let corner = at(0, 0);
     assert!(
-        (out.data[0][0] - out.data[0][1]).abs() < 1e-4 && (out.data[0][1] - out.data[0][2]).abs() < 1e-4,
-        "attenuated 3-channel clip must neutralize: {:?}",
-        out.data[0]
+        (corner[0] - corner[1]).abs() < 1e-4 && (corner[1] - corner[2]).abs() < 1e-4,
+        "attenuated 3-channel clip must stay neutral: {corner:?}"
     );
+    let center = at(12, 12);
     assert!(
-        out.data[1 * 4 + 2][0] > 0.55 && out.data[1 * 4 + 2][0] > out.data[1 * 4 + 2][1],
-        "attenuated R-clipped pixel must reconstruct R from neighbors: {:?}",
-        out.data[1 * 4 + 2]
+        center[0] > 0.52 && center[0] > center[1],
+        "attenuated R-clipped pixel must reconstruct R above 0.50 from neighbors: {center:?}"
     );
 }
 

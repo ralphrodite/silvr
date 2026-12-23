@@ -1,10 +1,12 @@
 pub mod colorspace;
 #[rustfmt::skip]
 pub mod colorspace_data;
+pub mod edge_mask;
 pub mod fft_conv;
 pub mod gaussian;
 pub mod image;
 pub mod interp;
+pub mod light_mask;
 pub mod lut;
 pub mod npy;
 pub mod numpy_rng;

@@ -244,6 +244,27 @@ pub struct GrainParams {
     /// carry the same grain.
     #[serde(default)]
     pub seed: u32,
+    /// Overall grain strength multiplier (0 = off, 1 = stock-accurate, 2 = 2×).
+    /// Scales the drawn grain delta without changing crystal size. Negs extension.
+    #[serde(default = "default_grain_amount")]
+    pub amount: f64,
+    /// Cross-channel grain coupling, 0 (independent C/M/Y layers, upstream
+    /// reference) to 100 (fully coupled luminance grain). Ignored on B&W.
+    /// Negs extension.
+    #[serde(default)]
+    pub luma_grain: f64,
+    /// Multi-scale grain clumping, 0 (off, upstream reference) to 100 (wide
+    /// spread of fine/medium/coarse clumps at matched RMS). Negs extension.
+    #[serde(default)]
+    pub clumping: f64,
+    /// Coarse clump blur radius as a multiple of grain blur (1.5–16×,
+    /// default 4×). Only active while `clumping > 0`. Negs extension.
+    #[serde(default = "default_clump_range")]
+    pub clump_range: f64,
+    /// Share of grain variance shifted into sparse neutral bright specks,
+    /// 0 (off) to 100 (all sparkle) at matched RMS. Negs extension.
+    #[serde(default)]
+    pub sparkle: f64,
 }
 
 fn default_grain_blur() -> f64 {
@@ -261,6 +282,12 @@ fn default_blur_dye_clouds_um() -> f64 {
 fn default_micro_structure() -> [f64; 2] {
     [0.2, 30.0]
 }
+fn default_grain_amount() -> f64 {
+    1.0
+}
+fn default_clump_range() -> f64 {
+    4.0
+}
 
 impl Default for GrainParams {
     fn default() -> Self {
@@ -277,6 +304,11 @@ impl Default for GrainParams {
             micro_structure: default_micro_structure(),
             monochrome: false,
             seed: 0,
+            amount: default_grain_amount(),
+            luma_grain: 0.0,
+            clumping: 0.0,
+            clump_range: default_clump_range(),
+            sparkle: 0.0,
         }
     }
 }
@@ -612,6 +644,37 @@ impl Default for FilmRenderingParams {
     }
 }
 
+/// Per-channel (Red/Cyan or Blue/Yellow) density-space crossover curve
+/// centered at the frame's metered midtone density `d_mid`.
+///
+/// Inside `[u_lo, u_hi]` (`u = d - d_mid`), `delta(u) = a * u + b * u^2` so
+/// midtones (`d = d_mid`) are strictly invariant. Below `d_lo = d_mid + u_lo`,
+/// continues along the shadow tangent and transitions smoothly via a C1
+/// quadratic bridge to `(0, 0)` with slope bounded in `[0.35, 2.50]` so bare
+/// film rebate `[0, 0, 0]` stays strictly zero and thin fog is never amplified.
+/// Above `d_hi = d_mid + u_hi`, continues along the highlight tangent slope.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConvertCastChannel {
+    pub d_mid: f64,
+    pub a: f64,
+    pub b: f64,
+    pub u_lo: f64,
+    pub u_hi: f64,
+}
+
+/// Frozen 3-band neutral-axis crossover measurement for a real negative scan.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConvertCastFit {
+    /// Measurement confidence in `[0.0, 1.0]`; `0.0` disables crossover correction.
+    pub confidence: f64,
+    /// Cyan (red-sensitive) layer crossover correction relative to green.
+    pub r: ConvertCastChannel,
+    /// Yellow (blue-sensitive) layer crossover correction relative to green.
+    pub b: ConvertCastChannel,
+}
+
 /// `film_render.convert`, upstream experimental's `ConvertFilmParams`
 /// (`runtime/params_schema.py`, 28bf883): reading a scan of a real negative
 /// back to film density. See [`crate::convert`].
@@ -638,6 +701,11 @@ pub struct ConvertFilmParams {
     /// ([`crate::flat_field`]). Empty is off. Always written, so the apps'
     /// defaults carry the key and an edit's light frame is kept on reopening.
     pub flat_field: String,
+    /// Strength of automatic 3-band crossover removal (`0.0..=1.0`, default `0.5`).
+    /// Has no effect until `cast_fit` is populated with `confidence > 0`.
+    pub cast_removal: f32,
+    /// Frozen per-frame 3-band crossover measurement (`negative::measure_cast`).
+    pub cast_fit: Option<ConvertCastFit>,
 }
 
 impl Default for ConvertFilmParams {
@@ -648,6 +716,8 @@ impl Default for ConvertFilmParams {
             base_percentile: 99.0,
             calibration: "1 0 0  0 1 0  0 0 1".into(),
             flat_field: String::new(),
+            cast_removal: default_half(),
+            cast_fit: None,
         }
     }
 }
@@ -1079,8 +1149,206 @@ pub struct RuntimeParams {
     /// Finishing edits on the scan; see [`crate::post`].
     #[serde(default)]
     pub post: crate::post::PostParams,
+    /// Finishing post-crop vignette; see [`spektrafilm_io::vignette`].
+    #[serde(default)]
+    pub vignette: spektrafilm_io::vignette::VignetteParams,
     #[serde(default)]
     pub workflow: WorkflowParams,
+    /// Direct lab-scanner output (bypassing paper printing); see [`crate::lab_scan`].
+    #[serde(default)]
+    pub lab_scan: LabScanParams,
+}
+
+/// Which lab scanner look renders the developed film when `lab_scan.active` is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabScannerModel {
+    #[default]
+    Frontier,
+    Noritsu,
+    Neutral,
+}
+
+impl LabScannerModel {
+    pub const ALL: [Self; 3] = [Self::Frontier, Self::Noritsu, Self::Neutral];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Frontier => "frontier",
+            Self::Noritsu => "noritsu",
+            Self::Neutral => "neutral",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Frontier => "Frontier",
+            Self::Noritsu => "Noritsu",
+            Self::Neutral => "Neutral",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "frontier" => Some(Self::Frontier),
+            "noritsu" => Some(Self::Noritsu),
+            "neutral" => Some(Self::Neutral),
+            _ => None,
+        }
+    }
+}
+
+/// Per-frame auto metering mode for lab scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabAutoBalance {
+    /// No automatic per-frame metering; preserve the film's exposure as-is.
+    #[default]
+    Off,
+    /// Auto-meter frame density only; keep scene colour temperature and casts.
+    Density,
+    /// Auto-meter both density and colour cast (foliage/sky-safe).
+    Color,
+}
+
+impl LabAutoBalance {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Density => "density",
+            Self::Color => "color",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "density" => Some(Self::Density),
+            "color" | "colour" => Some(Self::Color),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Minilab operator keypad offsets in clicks (stored as floats so neutral
+/// pickers and smooth scrubbing stay exact).
+///
+/// Sign matches a real minilab console (e.g. SP-3000): `+c/+m/+y` turns the
+/// photograph more cyan/magenta/yellow (removing red/green/blue light), and
+/// `+d` makes the photograph darker (more density).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabKeysParams {
+    #[serde(default)]
+    pub c: f32,
+    #[serde(default)]
+    pub m: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub d: f32,
+}
+
+impl LabKeysParams {
+    pub fn is_zero(&self) -> bool {
+        self.c == 0.0 && self.m == 0.0 && self.y == 0.0 && self.d == 0.0
+    }
+}
+
+/// Optional per-parameter overrides on top of the selected scanner's look.
+/// `None` inherits the scanner's own value for the current film type.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabTuningParams {
+    #[serde(default)]
+    pub gamma: Option<f32>,
+    #[serde(default)]
+    pub white: Option<f32>,
+    #[serde(default)]
+    pub black: Option<f32>,
+    #[serde(default)]
+    pub shoulder: Option<f32>,
+    #[serde(default)]
+    pub toe: Option<f32>,
+    /// Subtractive colour saturation (`1.0` = neutral, `0.0..=2.0`).
+    #[serde(default)]
+    pub saturation: Option<f32>,
+    /// Density-space saturation damping / vibrance (`0.0..=1.0`).
+    #[serde(default)]
+    pub sat_damping: Option<f32>,
+    /// Skin-tone saturation protection (`0.0..=1.0`).
+    #[serde(default)]
+    pub skin_protect: Option<f32>,
+    /// Blue/violet saturation protection (`0.0..=1.0`).
+    #[serde(default)]
+    pub blue_protect: Option<f32>,
+    /// Deep-shadow colour drain toward neutral (`0.0..=1.0`).
+    #[serde(default)]
+    pub shadow_desat: Option<f32>,
+    /// Near-white highlight colour drain toward neutral (`0.0..=1.0`).
+    #[serde(default)]
+    pub highlight_desat: Option<f32>,
+    /// Apply subtractive saturation before the soft-clip curve so saturated
+    /// highlights roll off smoothly into creamy pastels.
+    #[serde(default)]
+    pub sat_in_film: Option<bool>,
+    #[serde(default)]
+    pub shadow_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub midtone_tint: Option<[f32; 3]>,
+    #[serde(default)]
+    pub highlight_tint: Option<[f32; 3]>,
+}
+
+impl LabTuningParams {
+    pub fn is_modified(&self) -> bool {
+        self.gamma.is_some()
+            || self.white.is_some()
+            || self.black.is_some()
+            || self.shoulder.is_some()
+            || self.toe.is_some()
+            || self.saturation.is_some()
+            || self.sat_damping.is_some()
+            || self.skin_protect.is_some()
+            || self.blue_protect.is_some()
+            || self.shadow_desat.is_some()
+            || self.highlight_desat.is_some()
+            || self.sat_in_film.is_some()
+            || self.shadow_tint.is_some()
+            || self.midtone_tint.is_some()
+            || self.highlight_tint.is_some()
+    }
+}
+
+/// Direct lab-scanner output settings. When `active` is true, lab scanning
+/// takes precedence over `io.scan_film` and paper printing is skipped.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LabScanParams {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub scanner: LabScannerModel,
+    #[serde(default)]
+    pub keys: LabKeysParams,
+    /// Overall contrast clicks (Soft ↔ Hard, `1.08^contrast` on γ).
+    #[serde(default)]
+    pub contrast: f32,
+    /// Midtone contrast clicks (`-5..=5`, variable-gamma punch pinned at
+    /// mid-grey so blacks and whites stay anchored).
+    #[serde(default)]
+    pub midtone_contrast: f32,
+    /// Highlight shoulder clicks (Soft ↔ Hard, `1.25^highlights` on `p_s`).
+    #[serde(default)]
+    pub highlights: f32,
+    /// Shadow toe clicks (Soft ↔ Hard, `1.25^shadows` on `p_t`).
+    #[serde(default)]
+    pub shadows: f32,
+    /// Local dynamic-range compression strength (`0..=1`); `None` uses the
+    /// scanner's default for the film type.
+    #[serde(default)]
+    pub hypertone: Option<f32>,
+    #[serde(default)]
+    pub auto: LabAutoBalance,
+    #[serde(default)]
+    pub tuning: LabTuningParams,
 }
 
 impl Default for RuntimeParams {
@@ -1095,7 +1363,9 @@ impl Default for RuntimeParams {
             io: IoParams::default(),
             settings: SettingsParams::default(),
             post: crate::post::PostParams::default(),
+            vignette: spektrafilm_io::vignette::VignetteParams::default(),
             workflow: WorkflowParams::default(),
+            lab_scan: LabScanParams::default(),
         }
     }
 }

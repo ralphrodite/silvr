@@ -147,6 +147,13 @@ pub fn interactive_dimensions(photo: (u32, u32), scale: f32, source: (u32, u32))
     )
 }
 
+/// A frame's size over its export's, at most 1, for
+/// [`Pipeline::with_pixel_scale`](crate::pipeline::Pipeline::with_pixel_scale):
+/// the export is the uncapped working frame, not a limited preview of it.
+pub fn export_scale(frame: (u32, u32), export: (u32, u32)) -> f64 {
+    (f64::from(frame.0.max(frame.1)) / f64::from(export.0.max(export.1))).min(1.0)
+}
+
 /// The source resampled for a settled preview, with the same Catmull–Rom
 /// as exports (`spektrafilm_io::resize::catmull_rom`): parallel, and
 /// highlights above 1 are kept.
@@ -154,11 +161,33 @@ pub fn rescale_preview_input_fast(image: &ImageBuf, dimensions: (u32, u32)) -> I
     spektrafilm_io::resize::catmull_rom(image, dimensions)
 }
 
+/// [`rescale_preview_input_fast`], optionally applying a 3×3 white-balance
+/// adjustment matrix per pixel on the fly (zero extra full-frame copy).
+pub fn rescale_preview_input_fast_with_matrix(
+    image: &ImageBuf,
+    dimensions: (u32, u32),
+    matrix: Option<[[f64; 3]; 3]>,
+) -> ImageBuf {
+    spektrafilm_io::resize::catmull_rom_with_matrix(image, dimensions, matrix)
+}
+
 /// The source reduced for an interactive preview: each output pixel is the
 /// mean of the source area it covers. Parallel over output rows and cheaper
 /// than the cubic resample above: a 60 MP source takes tens of milliseconds.
 /// Only for frames shown while a slider moves; see [`interactive_dimensions`].
 pub fn downsample_area(image: &ImageBuf, (new_w, new_h): (u32, u32)) -> ImageBuf {
+    downsample_area_with_matrix(image, (new_w, new_h), None)
+}
+
+/// [`downsample_area`], optionally multiplying each source pixel by a 3×3
+/// linear white-balance matrix (`f64 -> f32`) as rows are summed, bit-identical
+/// to applying [`spektrafilm_io::apply_wb_image`] first without allocating a
+/// full-resolution copy.
+pub fn downsample_area_with_matrix(
+    image: &ImageBuf,
+    (new_w, new_h): (u32, u32),
+    matrix: Option<[[f64; 3]; 3]>,
+) -> ImageBuf {
     assert!(new_w >= 1 && new_h >= 1 && new_w <= image.width && new_h <= image.height);
     let (sw, sh) = (image.width as usize, image.height as usize);
     let (dw, dh) = (new_w as usize, new_h as usize);
@@ -183,10 +212,22 @@ pub fn downsample_area(image: &ImageBuf, (new_w, new_h): (u32, u32)) -> ImageBuf
         .zip(rows.par_iter())
         .for_each(|(line, (y0, row_weights))| {
             let mut sum = vec![0f32; sw * 3];
-            for (k, &w) in row_weights.iter().enumerate() {
-                let row = &image.data[(y0 + k) * sw * 3..(y0 + k + 1) * sw * 3];
-                for (s, &v) in sum.iter_mut().zip(row) {
-                    *s += w * to_f32(v);
+            if let Some(m) = matrix {
+                for (k, &w) in row_weights.iter().enumerate() {
+                    let row = &image.data[(y0 + k) * sw * 3..(y0 + k + 1) * sw * 3];
+                    for (s, p) in sum.chunks_exact_mut(3).zip(row.chunks_exact(3)) {
+                        let px = spektrafilm_io::apply_wb_pixel(&m, [to_f32(p[0]), to_f32(p[1]), to_f32(p[2])]);
+                        s[0] += w * px[0];
+                        s[1] += w * px[1];
+                        s[2] += w * px[2];
+                    }
+                }
+            } else {
+                for (k, &w) in row_weights.iter().enumerate() {
+                    let row = &image.data[(y0 + k) * sw * 3..(y0 + k + 1) * sw * 3];
+                    for (s, &v) in sum.iter_mut().zip(row) {
+                        *s += w * to_f32(v);
+                    }
                 }
             }
             for (x, (x0, column_weights)) in columns.iter().enumerate() {

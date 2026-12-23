@@ -472,8 +472,8 @@ pub fn encode_image_jpeg<W: Write>(
 
     // Header
     writer.write_all(&[0xFF, MARKER_SOI])?;
-    // APP0 JFIF 1.02 (1:1 aspect)
-    write_segment(writer, MARKER_APP0, b"JFIF\0\x01\x02\x00\x00\x01\x00\x01\x00\x00")?;
+    // APP0 JFIF 1.02 (300 DPI, matching save::EXPORT_DPI)
+    write_segment(writer, MARKER_APP0, b"JFIF\0\x01\x02\x01\x01\x2C\x01\x2C\x00\x00")?;
     if !exif_blob.is_empty() {
         ensure!(exif_blob.len() + 6 + 2 <= 65535, "EXIF metadata exceeds JPEG APP1 limit");
         let mut app1 = Vec::with_capacity(6 + exif_blob.len());

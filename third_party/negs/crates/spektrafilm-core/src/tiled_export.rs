@@ -44,6 +44,7 @@ use spektrafilm_io::{
     metadata::ImageMetadata,
     resize::{self, Fit},
     save::{SaveOptions, save_image_with_options, save_rgb8_with_options, save_rgb16_with_options},
+    vignette::{self, VignetteParams},
 };
 use spektrafilm_math::{
     colorspace::RgbColourspace,
@@ -53,7 +54,7 @@ use spektrafilm_math::{
 use web_time::Instant;
 
 use crate::{
-    image_size,
+    heal, image_size,
     params::RuntimeParams,
     pipeline::{Pipeline, clip_to_display},
     post::{PostParams, PostProcess},
@@ -89,9 +90,37 @@ pub enum ExportSource {
         interpretation: InputInterpretation,
     },
     Full(ImageBuf),
+    /// Another source with its repairs on it; see [`ExportSource::healed`].
+    Healed {
+        source: Box<ExportSource>,
+        patches: heal::Patches,
+        /// The photograph's metering frame, once `source` can no longer give
+        /// it: resized, its repairs are already in its pixels.
+        metering: Option<ImageBuf>,
+    },
+}
+
+/// Reads an export source's pixels for its repairs.
+struct HealReader<'a>(&'a ExportSource);
+impl heal::Read for HealReader<'_> {
+    type Error = anyhow::Error;
+    fn read(&self, (x, y, w, h): heal::Rect) -> Result<ImageBuf> {
+        self.0.extract_rect(x, y, w, h)
+    }
 }
 
 impl ExportSource {
+    /// This photograph with `repairs`, solved from the rectangles they touch.
+    /// Metering still reads it without them. Without repairs, unchanged.
+    pub fn healed(self, repairs: &[heal::Repair]) -> Result<Self> {
+        if repairs.is_empty() {
+            return Ok(self);
+        }
+        let (width, height) = self.full_size();
+        let patches = heal::patches(repairs, &HealReader(&self), width, height)?;
+        Ok(Self::Healed { source: Box::new(self), patches, metering: None })
+    }
+
     /// Wrap an already-decoded `ImageBuf` (useful for tests and small inputs).
     pub fn from_image(image: ImageBuf) -> Self {
         Self::Full(image)
@@ -108,7 +137,15 @@ impl ExportSource {
     ) -> Result<(Self, InputColour, bool)> {
         if spektrafilm_io::is_raw(path) {
             wb.validate()?;
-            if let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)? {
+            // On macOS builds with Apple RAW enabled, whole-frame `render`
+            // decodes RAWs through `RawDecoderPreference::Auto` (Apple RAW,
+            // falling back to rawler), whereas `CompactRawSensor` always uses
+            // rawler. Skip the compact rawler fast-path there so tiled exports
+            // match whole-frame renders for RAWs of every size; Android, Linux
+            // and Windows keep bounded `CompactRawSensor`.
+            if !spektrafilm_io::raw::prefers_apple_raw()
+                && let Some(sensor) = CompactRawSensor::try_open_path(path, wb, lens, compact_min_pixels)?
+            {
                 let colour = InputColour::raw(sensor.decoder_name());
                 let lens_supported = sensor.lens_correction_supported();
                 return Ok((Self::CompactRaw(sensor), colour, lens_supported));
@@ -158,6 +195,7 @@ impl ExportSource {
             Self::CompactRaw(s) => s.full_size(),
             Self::RasterRgb8 { img, .. } => img.dimensions(),
             Self::Full(buf) => (buf.width, buf.height),
+            Self::Healed { source, .. } => source.full_size(),
         }
     }
 
@@ -166,6 +204,7 @@ impl ExportSource {
             Self::CompactRaw(s) => s.kind(),
             Self::RasterRgb8 { .. } => "raster-rgb8",
             Self::Full(_) => "full-f32",
+            Self::Healed { source, .. } => source.kind(),
         }
     }
 
@@ -226,6 +265,11 @@ impl ExportSource {
                 });
                 Ok(ImageBuf::from_data(w, h, data))
             }
+            Self::Healed { source, patches, .. } => {
+                let mut tile = source.extract_rect(ox, oy, w, h)?;
+                patches.write(&mut tile, ox, oy);
+                Ok(tile)
+            }
         }
     }
 
@@ -235,6 +279,8 @@ impl ExportSource {
     pub fn metering_preview(&self) -> Result<ImageBuf> {
         match self {
             Self::Full(buf) => Ok(stages::filming::metering_preview(buf)),
+            Self::Healed { metering: Some(metering), .. } => Ok(metering.clone()),
+            Self::Healed { source, .. } => source.metering_preview(),
             _ => {
                 let (w, h) = self.full_size();
                 stages::filming::metering_preview_streaming(w, h, |y0, rows| {
@@ -357,6 +403,11 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
             5.5 * sigma
         }
     };
+    // The clumps' blur, FIR at every σ (`gaussian_blur_channel_exact`).
+    let exact_radius = |sigma: f64| -> f64 {
+        let (steps, step_sigma) = spektrafilm_math::gaussian::exact_blur_steps(sigma);
+        steps as f64 * (3.0 * step_sigma + 0.5).floor()
+    };
     let mut halo = 0.0_f64;
 
     if film_effects && params.camera.diffusion_filter.active {
@@ -398,7 +449,7 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
     if film_effects && crate::grain::grain_active(params) {
         let gp = spektrafilm_model::grain::gpu_params(
             &crate::grain::grain_curves(&pipeline.film),
-            &crate::grain::grain_settings(&pipeline.film, &params.film_render.grain),
+            &crate::grain::grain_settings_for_runtime(&pipeline.film, params, pipeline.pixel_scale()),
             stages::filming::grain_pixel_size_um(params, full_w, full_h),
             pipeline.film.is_positive(),
             params.film_render.grain.monochrome,
@@ -412,6 +463,10 @@ pub fn required_halo(pipeline: &Pipeline, full_w: u32, full_h: u32, max_halo: u3
         halo += dye_rad;
         if let Some([_, blur]) = gp.micro_structure {
             halo += gauss_radius(blur as f64);
+        }
+        if let Some(clump) = gp.clump {
+            halo += exact_radius(clump.medium_sigma_px as f64)
+                + exact_radius(clump.coarse_step_sigma_px as f64);
         }
         halo += gauss_radius(gp.blur_px as f64);
         if let Some([sigma, _]) = gp.mult_usm {
@@ -628,6 +683,7 @@ pub fn usm_totals_to_f32(totals: [u64; 6]) -> [f32; 6] {
 #[derive(Clone, Debug)]
 pub struct ExportFinish {
     pub post: PostParams,
+    pub vignette: VignetteParams,
     pub crop: Option<Crop>,
     pub crop_after_post: bool,
     pub flip: bool,
@@ -643,6 +699,7 @@ impl Default for ExportFinish {
     fn default() -> Self {
         Self {
             post: PostParams::default(),
+            vignette: VignetteParams::default(),
             crop: None,
             crop_after_post: true,
             flip: false,
@@ -654,6 +711,14 @@ impl Default for ExportFinish {
             save_options: SaveOptions::default(),
         }
     }
+}
+
+/// Progress snapshot reported during [`export_tiled_to_file_with_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportProgress {
+    pub stage: &'static str,
+    pub done: usize,
+    pub total: usize,
 }
 
 /// Diagnostics returned by [`export_tiled_to_file`] / [`export_tiled_rgb8`].
@@ -840,6 +905,7 @@ pub fn export_tiled_rgb8(
     let (full_w, full_h) = source.full_size();
     let mut params = pipeline.params.clone();
     params.post = PostParams::default();
+    params.vignette = VignetteParams::default();
     image_size::clear(&mut params);
     let pipeline = pipeline.clone().with_params(params.clone());
 
@@ -848,6 +914,12 @@ pub fn export_tiled_rgb8(
         pipeline.autoexposure_ev(&preview)
     } else {
         0.0
+    };
+    let lab_meter = if params.lab_scan.active {
+        let preview = source.metering_preview()?;
+        Some(std::sync::Arc::new(pipeline.meter_lab_scan(&preview, ae_ev)))
+    } else {
+        None
     };
     let converting = params.workflow.converts_film();
     let need_tiled_prep = !converting && !params.prep.is_identity() && !params.prep.is_exposure_only();
@@ -869,7 +941,16 @@ pub fn export_tiled_rgb8(
     let mut used_backend = backend.name().to_owned();
     let t_pass1 = Instant::now();
     let grain_usm_sums = if two_pass_usm {
-        let sums = run_grain_usm_pass1(source, &pipeline, tiled_prep.as_ref(), ae_ev, &grid, backend)?;
+        let sums = run_grain_usm_pass1(
+            source,
+            &pipeline,
+            tiled_prep.as_ref(),
+            ae_ev,
+            &grid,
+            backend,
+            &mut || {},
+            &mut || false,
+        )?;
         Some(sums)
     } else {
         None
@@ -884,7 +965,7 @@ pub fn export_tiled_rgb8(
     let mut out_rgb = vec![0u8; out_len];
     let encoding = Encoding::new(&params.io.output_color_space, params.io.output_cctf_encoding);
     let post_cpu = (!post.is_identity()).then(|| PostProcess::new(post, encoding.encoded, encoding.space.name));
-    let slide_scan = params.io.scan_film && pipeline.film.is_positive();
+    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
 
     for idx in 0..total_tiles {
         let tile = grid.tile(idx);
@@ -893,6 +974,9 @@ pub fn export_tiled_rgb8(
             .clone()
             .with_autoexposure_ev(ae_ev)
             .with_tile(full_w, full_h, tile.ox, tile.oy);
+        if let Some(m) = &lab_meter {
+            tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+        }
         if let Some(sums) = grain_usm_sums {
             tpipe = tpipe.with_grain_usm_sums(sums);
         }
@@ -971,12 +1055,51 @@ pub fn export_tiled_to_file(
     output_path: &Path,
     film_name: &str,
     paper_name: &str,
-    mut params: RuntimeParams,
+    params: RuntimeParams,
     finish: ExportFinish,
     data_dir: &Path,
     backend: &dyn ComputeBackend,
     target_tile_pixels: u64,
     max_halo: u32,
+) -> Result<TiledExportReport> {
+    export_tiled_to_file_with_progress(
+        input_path,
+        output_path,
+        film_name,
+        paper_name,
+        params,
+        &[],
+        None,
+        finish,
+        data_dir,
+        backend,
+        target_tile_pixels,
+        max_halo,
+        |_, _, _| {},
+        || false,
+    )
+}
+
+/// Full native tiled export with the photograph's repairs and its dodging and
+/// burning, streaming progress
+/// updates (`"decode"`, `"tiles"`, `"finish"`) and cooperative cancellation
+/// checks.
+#[allow(clippy::too_many_arguments)]
+pub fn export_tiled_to_file_with_progress(
+    input_path: &Path,
+    output_path: &Path,
+    film_name: &str,
+    paper_name: &str,
+    mut params: RuntimeParams,
+    repairs: &[heal::Repair],
+    dodge_burn: Option<crate::dodge_burn::DodgeBurn>,
+    finish: ExportFinish,
+    data_dir: &Path,
+    backend: &dyn ComputeBackend,
+    target_tile_pixels: u64,
+    max_halo: u32,
+    mut on_progress: impl FnMut(&str, usize, usize),
+    mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<TiledExportReport> {
     let started = Instant::now();
     ensure!(
@@ -995,8 +1118,15 @@ pub fn export_tiled_to_file(
     params.io.raw_white_balance.validate()?;
     params.io.input_interpretation.validate()?;
     params.prep.validate().map_err(anyhow::Error::msg)?;
+    finish.vignette.validate().map_err(anyhow::Error::msg)?;
     params.settings.serial_grain = false;
     params.post = PostParams::default();
+    params.vignette = VignetteParams::default();
+
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
+    on_progress("decode", 0, 0);
 
     let t_dec = Instant::now();
     let (source, input_colour, _) = ExportSource::open_path(
@@ -1006,9 +1136,14 @@ pub fn export_tiled_to_file(
         &params.io.input_interpretation,
         COMPACT_RAW_MIN_PIXELS,
     )?;
+    let source = source.healed(repairs)?;
     let source_kind = source.kind();
     let (full_w, full_h) = source.full_size();
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
 
     params.io.apply_input_colour(&input_colour);
     let size = image_size::resolve(&params, (full_w, full_h), finish.crop.as_ref())?;
@@ -1017,22 +1152,49 @@ pub fn export_tiled_to_file(
     // different from the source, resample once before tiling.
     let source = if size.working != (full_w, full_h) {
         let full = source.extract_rect(0, 0, full_w, full_h)?;
-        ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working))
+        let resized = ExportSource::Full(spektrafilm_io::resize::catmull_rom(&full, size.working));
+        if repairs.is_empty() {
+            resized
+        } else {
+            let metering = Some(source.metering_preview()?);
+            ExportSource::Healed { source: Box::new(resized), patches: Default::default(), metering }
+        }
     } else {
         source
     };
     let (work_w, work_h) = source.full_size();
 
+    let dodge_burn = match dodge_burn {
+        Some(db) if db.needs_guide() && !db.has_prepared_edges() => {
+            let guide = spektrafilm_math::edge_mask::EdgeGuide::from_bands(
+                work_w,
+                work_h,
+                &params.io.input_color_space,
+                params.io.input_cctf_decoding,
+                |y0, rows| source.extract_rect(0, y0, work_w, rows),
+            )?;
+            Some(db.with_edges(std::sync::Arc::new(guide), None))
+        }
+        other => other,
+    };
+
     let film = crate::profile::load_profile_by_name(data_dir, film_name)?;
     let paper = crate::profile::load_profile_by_name(data_dir, paper_name)?;
     let pipeline = Pipeline::new_with_spectral(film, paper, params.clone(), data_dir)
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)?
+        .with_dodge_burn(dodge_burn);
 
     let ae_ev = if !params.workflow.converts_film() && params.camera.auto_exposure {
         let preview = source.metering_preview()?;
         pipeline.autoexposure_ev(&preview)
     } else {
         0.0
+    };
+    let lab_meter = if params.lab_scan.active {
+        let preview = source.metering_preview()?;
+        Some(std::sync::Arc::new(pipeline.meter_lab_scan(&preview, ae_ev)))
+    } else {
+        None
     };
     let converting = params.workflow.converts_film();
     let need_tiled_prep = !converting && !params.prep.is_identity() && !params.prep.is_exposure_only();
@@ -1055,20 +1217,43 @@ pub fn export_tiled_to_file(
     let straightened = finish.crop.is_some_and(|c| c.angle != 0.0);
     let min_halo = if straightened { 2 } else { 0 };
 
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
+
     let grid = TileGrid::plan_with_min_halo(work_w, work_h, &pipeline, target_tile_pixels, max_halo, min_halo);
     let total_tiles = grid.total();
     let two_pass_usm = needs_grain_usm_pass(&pipeline, &grid);
+    let total_steps = if two_pass_usm {
+        total_tiles as usize * 2
+    } else {
+        total_tiles as usize
+    };
+    let mut done_steps: usize = 0;
+    on_progress("tiles", 0, total_steps);
 
     let t_pass1 = Instant::now();
     let grain_usm_sums = if two_pass_usm {
-        Some(run_grain_usm_pass1(&source, &pipeline, tiled_prep.as_ref(), ae_ev, &grid, backend)?)
+        Some(run_grain_usm_pass1(
+            &source,
+            &pipeline,
+            tiled_prep.as_ref(),
+            ae_ev,
+            &grid,
+            backend,
+            &mut || {
+                done_steps += 1;
+                on_progress("tiles", done_steps, total_steps);
+            },
+            &mut is_cancelled,
+        )?)
     } else {
         None
     };
     let pass1_ms = if two_pass_usm { t_pass1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
     let t_ren = Instant::now();
-    let slide_scan = params.io.scan_film && pipeline.film.is_positive();
+    let slide_scan = !params.lab_scan.active && params.io.scan_film && pipeline.film.is_positive();
     let post_cpu = (!finish.post.is_identity())
         .then(|| PostProcess::new(&finish.post, encoding.encoded, encoding.space.name));
     let mut used_backend = backend.name().to_owned();
@@ -1089,24 +1274,40 @@ pub fn export_tiled_to_file(
     let save_options = SaveOptions { linear: !encoding.encoded, ..finish.save_options.clone() };
 
     let (out_w, out_h, render_ms, finish_ms) = if fast_rgb8 {
+        let (crop_x, crop_y, crop_w, crop_h) = match finish.crop {
+            Some(c) => c.pixels(work_w, work_h),
+            None => (0, 0, work_w, work_h),
+        };
+        let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb = vec![0u8; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
 
             let gpu_rgba = if !slide_scan
                 && post_cpu.is_none()
+                && !has_vignette
                 && backend.is_gpu()
                 && backend.is_healthy()
                 && tpipe.display_on_gpu(backend)
@@ -1134,13 +1335,33 @@ pub fn export_tiled_to_file(
                 if let Some(pp) = &post_cpu {
                     pp.apply(&mut scan);
                 }
+                if has_vignette {
+                    vignette::apply_tile_f32(
+                        &mut scan,
+                        tile.ox,
+                        tile.oy,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_h,
+                        &finish.vignette,
+                        encoding,
+                    );
+                }
                 copy_scan_interior_to_rgb8(&scan, &tile, work_w as usize, &mut out_rgb);
             }
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         // Release source & prep before finishing/encoding to keep peak RSS low.
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let (mut rgb, mut w, mut h) = crop_flip_rotate_rgb8(
@@ -1178,22 +1399,44 @@ pub fn export_tiled_to_file(
                 h = bh;
             }
         }
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         save_rgb8_with_options(&rgb, w, h, output_path, metadata.as_ref(), &save_options)?;
+        if is_cancelled() {
+            let _ = std::fs::remove_file(output_path);
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else if depth == 16 && !straightened && finish.fit.is_none() && finish.border.is_none() {
         // Compact 16-bit RGB16 accumulator (6 B/px, half of f32) for 16-bit PNG/TIFF.
+        let (crop_x, crop_y, crop_w, crop_h) = match finish.crop {
+            Some(c) => c.pixels(work_w, work_h),
+            None => (0, 0, work_w, work_h),
+        };
+        let has_vignette = !finish.vignette.is_identity();
         let mut out_rgb16 = vec![0u16; (work_w as usize) * (work_h as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1203,14 +1446,34 @@ pub fn export_tiled_to_file(
             if let Some(pp) = &post_cpu {
                 pp.apply(&mut scan);
             }
+            if has_vignette {
+                vignette::apply_tile_f32(
+                    &mut scan,
+                    tile.ox,
+                    tile.oy,
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    &finish.vignette,
+                    encoding,
+                );
+            }
             if space_differs {
                 stages::scanning::convert_output(&mut scan, encoding.space.name, target_space.name, encoding.encoded);
             }
             copy_scan_interior_to_rgb16(&scan, &tile, work_w as usize, &mut out_rgb16);
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let (rgb16, w, h) = crop_flip_rotate_rgb16(
@@ -1221,7 +1484,14 @@ pub fn export_tiled_to_file(
             finish.flip,
             finish.rotate_cw,
         );
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         save_rgb16_with_options(&rgb16, w, h, output_path, metadata.as_ref(), &save_options)?;
+        if is_cancelled() {
+            let _ = std::fs::remove_file(output_path);
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else if straightened {
         // Straightened crop: evaluate bilinear taps directly in f32/f64 per tile
@@ -1237,16 +1507,26 @@ pub fn export_tiled_to_file(
         let mut cropped_data = vec![from_f64(0.0); (cw as usize) * (ch as usize) * 3];
 
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1284,10 +1564,17 @@ pub fn export_tiled_to_file(
                         }
                     }
                 });
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let mut image = ImageBuf::from_data(cw, ch, cropped_data);
@@ -1306,6 +1593,7 @@ pub fn export_tiled_to_file(
             metadata.as_ref(),
             &save_options,
             data_dir,
+            &mut is_cancelled,
         )?;
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     } else {
@@ -1318,16 +1606,26 @@ pub fn export_tiled_to_file(
         };
         let mut acc = vec![from_f32(0.0); (cw as usize) * (ch as usize) * 3];
         for idx in 0..total_tiles {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("Export cancelled"));
+            }
             let tile = grid.tile(idx);
             let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
             let mut tpipe = pipeline
                 .clone()
                 .with_autoexposure_ev(ae_ev)
                 .with_tile(work_w, work_h, tile.ox, tile.oy);
+            if let Some(m) = &lab_meter {
+                tpipe = tpipe.with_lab_meter(std::sync::Arc::clone(m));
+            }
             if let Some(sums) = grain_usm_sums {
                 tpipe = tpipe.with_grain_usm_sums(sums);
             }
             if let Some(prep) = &tiled_prep {
+                if tpipe.dodge_burn().is_some_and(crate::dodge_burn::DodgeBurn::needs_guide) {
+                    let pre_light = tpipe.light_mask_for(&tile_buf);
+                    tpipe = tpipe.with_precomputed_light_mask(pre_light);
+                }
                 prep.apply_tile(&mut tile_buf, tile.ox, tile.oy).map_err(anyhow::Error::msg)?;
                 tpipe = tpipe.with_prep_applied();
             }
@@ -1356,10 +1654,17 @@ pub fn export_tiled_to_file(
                         .copy_from_slice(&scan.data[src_i..src_i + copy_w * 3]);
                 }
             }
+            done_steps += 1;
+            on_progress("tiles", done_steps, total_steps);
         }
         let render_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
         drop(source);
         drop(tiled_prep);
+
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
+        on_progress("finish", total_steps, total_steps);
 
         let t_fin = Instant::now();
         let image = ImageBuf::from_data(cw, ch, acc);
@@ -1373,6 +1678,7 @@ pub fn export_tiled_to_file(
             metadata.as_ref(),
             &save_options,
             data_dir,
+            &mut is_cancelled,
         )?;
         (w, h, render_ms, t_fin.elapsed().as_secs_f64() * 1000.0)
     };
@@ -1423,7 +1729,11 @@ fn finish_and_save_f32(
     metadata: Option<&ImageMetadata>,
     save_options: &SaveOptions,
     data_dir: &Path,
+    is_cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<(u32, u32)> {
+    if !finish.vignette.is_identity() {
+        vignette::apply_image(&mut image, &finish.vignette, encoding);
+    }
     if finish.flip || finish.rotate_cw.rem_euclid(4) != 0 {
         image = image.flipped_rotated_cw(finish.flip, finish.rotate_cw);
     }
@@ -1443,11 +1753,19 @@ fn finish_and_save_f32(
     if target_space.name != encoding.space.name {
         stages::scanning::convert_output(&mut image, encoding.space.name, target_space.name, encoding.encoded);
     }
+    if is_cancelled() {
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
     let dims = (image.width, image.height);
     save_image_with_options(&image, output_path, metadata, save_options)?;
+    if is_cancelled() {
+        let _ = std::fs::remove_file(output_path);
+        return Err(anyhow::anyhow!("Export cancelled"));
+    }
     Ok(dims)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_grain_usm_pass1(
     source: &ExportSource,
     pipeline: &Pipeline,
@@ -1455,9 +1773,14 @@ fn run_grain_usm_pass1(
     ae_ev: f64,
     grid: &TileGrid,
     backend: &dyn ComputeBackend,
+    on_tile: &mut dyn FnMut(),
+    is_cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<[f32; 6]> {
     let mut totals = [0u64; 6];
     for idx in 0..grid.total() {
+        if is_cancelled() {
+            return Err(anyhow::anyhow!("Export cancelled"));
+        }
         let tile = grid.tile(idx);
         let mut tile_buf = source.extract_rect(tile.ox, tile.oy, tile.padded_w, tile.padded_h)?;
         let mut tpipe = pipeline
@@ -1491,6 +1814,7 @@ fn run_grain_usm_pass1(
         for c in 0..6 {
             totals[c] = totals[c].wrapping_add(s[c]);
         }
+        on_tile();
     }
     Ok(usm_totals_to_f32(totals))
 }
