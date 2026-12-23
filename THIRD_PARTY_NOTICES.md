@@ -40,10 +40,16 @@ in `third_party/negs/vendor/rawler`.
   [Fotufilm](https://fotufilm.com) by MUAStudio Inc., licensed under **CC BY-SA 4.0**
   (`third_party/negs/data/FOTUFILM_LICENSE.txt`; modifications listed in
   `third_party/negs/data/CHANGELOG.txt`).
-- **Athanor spectral upsampling table**
-  (`third_party/negs/data/luts/spectral_upsampling/athanor2026beta2_1_reflectance_xy_tc.npy`): by
+- **Athanor 2027 spectral upsampling table**
+  (`third_party/negs/data/luts/spectral_upsampling/athanor2027_reflectance_xy_tc.npy`): by
   Paulo Cunha Martins, Alchemy Color ([athanor](https://github.com/alchemy-color/athanor)),
   **CC BY-SA 4.0**.
+- **Lab-scanner tables** (`third_party/negs/data/scanners/`, compiled into `spektrafilm-core`):
+  `frontier_350_rec709.bin` derived from NegPy (`frontier.npz`, **GPL-3.0**) and `status_m.json`
+  (ISO 5-3:1984 Table 4 transcription adapted from `ctruett/negs`, **GPL-3.0**).
+- **Highlight reconstruction** (`third_party/negs/crates/spektrafilm-io/src/highlights.rs`):
+  pre-demosaic "inpaint opposed" algorithm adapted from [darktable](https://www.darktable.org/)
+  (darktable developers & G'MIC team, **GPL-3.0**).
 - **negs datasheet profiles** (`"negs_built": true` in catalog): documented with sources in
   `third_party/negs/data/CHANGELOG.txt`.
 - **Viewfinder 3D LUTs** (`app/src/main/assets/luts/`): baked from vendored `negs` /

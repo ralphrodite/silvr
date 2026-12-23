@@ -87,34 +87,41 @@ pub fn chroma(image: &mut ImageBuf, strength: u8) -> Option<ChromaReport> {
 
     // One pass: each row's coefficients interpolated from the small grid, applied
     // to the full-size luma, and the colour rebuilt around the unchanged luma.
+    let fill_row = |plane: &[f32], y0: u32, y1: u32, ty: f32, dst: &mut [f32]| {
+        let (top, bottom) = (&plane[y0 as usize * lw..][..lw], &plane[y1 as usize * lw..][..lw]);
+        for ((d, &t), &b) in dst.iter_mut().zip(top).zip(bottom) {
+            *d = t + ty * (b - t);
+        }
+    };
     image
         .data
         .par_chunks_mut(3 * w)
         .enumerate()
-        .for_each(|(row, line)| {
-            let (y0, y1, ty) = rows[row];
-            let at_row = |plane: &[f32]| -> Vec<f32> {
-                let (top, bottom) = (&plane[y0 as usize * lw..][..lw], &plane[y1 as usize * lw..][..lw]);
-                top.iter().zip(bottom).map(|(t, b)| t + ty * (b - t)).collect()
-            };
-            let (a_cb, b_cb) = (at_row(&coefficients[0].0), at_row(&coefficients[0].1));
-            let (a_cr, b_cr) = (at_row(&coefficients[1].0), at_row(&coefficients[1].1));
-            for (x, p) in line.chunks_mut(3).enumerate() {
-                let i = row * w + x;
-                let (x0, x1, tx) = columns[x];
-                let at = |v: &[f32]| v[x0 as usize] + tx * (v[x1 as usize] - v[x0 as usize]);
-                let smooth_cb = at(&a_cb) * y[i] + at(&b_cb);
-                let smooth_cr = at(&a_cr) * y[i] + at(&b_cr);
-                let cb = cb[i] + applied * (smooth_cb - cb[i]);
-                let cr = cr[i] + applied * (smooth_cr - cr[i]);
-                let er = y[i] + cr;
-                let eb = y[i] + cb;
-                let eg = (y[i] - LUMA[0] * er - LUMA[2] * eb) / LUMA[1];
-                p[0] = from_f32(decode(er));
-                p[1] = from_f32(decode(eg));
-                p[2] = from_f32(decode(eb));
-            }
-        });
+        .for_each_init(
+            || (vec![0f32; lw], vec![0f32; lw], vec![0f32; lw], vec![0f32; lw]),
+            |(a_cb, b_cb, a_cr, b_cr), (row, line)| {
+                let (y0, y1, ty) = rows[row];
+                fill_row(&coefficients[0].0, y0, y1, ty, a_cb);
+                fill_row(&coefficients[0].1, y0, y1, ty, b_cb);
+                fill_row(&coefficients[1].0, y0, y1, ty, a_cr);
+                fill_row(&coefficients[1].1, y0, y1, ty, b_cr);
+                for (x, p) in line.chunks_mut(3).enumerate() {
+                    let i = row * w + x;
+                    let (x0, x1, tx) = columns[x];
+                    let at = |v: &[f32]| v[x0 as usize] + tx * (v[x1 as usize] - v[x0 as usize]);
+                    let smooth_cb = at(a_cb) * y[i] + at(b_cb);
+                    let smooth_cr = at(a_cr) * y[i] + at(b_cr);
+                    let cb = cb[i] + applied * (smooth_cb - cb[i]);
+                    let cr = cr[i] + applied * (smooth_cr - cr[i]);
+                    let er = y[i] + cr;
+                    let eb = y[i] + cb;
+                    let eg = (y[i] - LUMA[0] * er - LUMA[2] * eb) / LUMA[1];
+                    p[0] = from_f32(decode(er));
+                    p[1] = from_f32(decode(eg));
+                    p[2] = from_f32(decode(eb));
+                }
+            },
+        );
     Some(report)
 }
 
@@ -239,35 +246,38 @@ fn box_rows(src: &[f32], w: usize, r: usize) -> Vec<f32> {
 fn box_columns(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     const BAND: usize = 32;
     let mut out = vec![0f32; src.len()];
-    out.par_chunks_mut(w * BAND).enumerate().for_each(|(band, rows)| {
-        let y0 = band * BAND;
-        let mut sum = vec![0f64; w];
-        let first = y0.saturating_sub(r);
-        let last = (y0 + r + 1).min(h);
-        for y in first..last {
-            for (s, &v) in sum.iter_mut().zip(&src[y * w..(y + 1) * w]) {
-                *s += f64::from(v);
-            }
-        }
-        for (i, line) in rows.chunks_mut(w).enumerate() {
-            let y = y0 + i;
-            let (a, b) = (y.saturating_sub(r), (y + r + 1).min(h));
-            let scale = 1.0 / (b - a) as f64;
-            for (o, s) in line.iter_mut().zip(&sum) {
-                *o = (s * scale) as f32;
-            }
-            if y + r + 1 < h {
-                for (s, &v) in sum.iter_mut().zip(&src[(y + r + 1) * w..(y + r + 2) * w]) {
+    out.par_chunks_mut(w * BAND).enumerate().for_each_init(
+        || vec![0f64; w],
+        |sum, (band, rows)| {
+            let y0 = band * BAND;
+            sum.fill(0.0);
+            let first = y0.saturating_sub(r);
+            let last = (y0 + r + 1).min(h);
+            for y in first..last {
+                for (s, &v) in sum.iter_mut().zip(&src[y * w..(y + 1) * w]) {
                     *s += f64::from(v);
                 }
             }
-            if y >= r {
-                for (s, &v) in sum.iter_mut().zip(&src[(y - r) * w..(y - r + 1) * w]) {
-                    *s -= f64::from(v);
+            for (i, line) in rows.chunks_mut(w).enumerate() {
+                let y = y0 + i;
+                let (a, b) = (y.saturating_sub(r), (y + r + 1).min(h));
+                let scale = 1.0 / (b - a) as f64;
+                for (o, s) in line.iter_mut().zip(sum.iter()) {
+                    *o = (s * scale) as f32;
+                }
+                if y + r + 1 < h {
+                    for (s, &v) in sum.iter_mut().zip(&src[(y + r + 1) * w..(y + r + 2) * w]) {
+                        *s += f64::from(v);
+                    }
+                }
+                if y >= r {
+                    for (s, &v) in sum.iter_mut().zip(&src[(y - r) * w..(y - r + 1) * w]) {
+                        *s -= f64::from(v);
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     out
 }
 

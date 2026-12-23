@@ -19,14 +19,20 @@ struct Params {
     n_wavelengths: u32,
     normalization_factor: f32,
     // Spatially-constant preflash exposure (per channel), added before log10.
-    // Zero unless the enlarger preflash is active.
-    preflash: vec4<f32>,
+    // Zero unless the enlarger preflash is active. vec3 is 16-byte aligned,
+    // so it lands at offset 16 right after the four leading scalars.
+    preflash: vec3<f32>,
+    // Dodging and burning: 1 when `light_mask` holds a multiplier per pixel for
+    // the image's exposure, applied before the preflash is added (no card
+    // covers the preflash). 0 leaves `light_mask` unread (one placeholder value).
+    has_light: u32,
     taps: array<SpectralTap, 128>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> density_cmy: array<f32>;        // [H*W*3]
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;       // [H*W*3]
+@group(0) @binding(3) var<storage, read> light_mask: array<f32>;         // [H*W] or [1]
 
 // Threads per workgroup; the host may lower it to what the GPU's
 // compiled pipeline supports (see `WgpuBackend::workgroup_size`).
@@ -58,7 +64,11 @@ fn main(
         raw += light * tap.weight.xyz;
     }
 
-    raw = raw * params.normalization_factor + params.preflash.xyz;
+    if params.has_light != 0u {
+        raw = raw * params.normalization_factor * light_mask[pixel_idx] + params.preflash;
+    } else {
+        raw = raw * params.normalization_factor + params.preflash;
+    }
 
     // Python: log10(np.fmax(raw, 0.0) + 1e-10)
     let clamped = log2(max(raw, vec3<f32>(0.0)) + vec3<f32>(1e-10)) * INV_LOG2_10;

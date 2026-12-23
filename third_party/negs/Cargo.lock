@@ -1996,7 +1996,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "spektrafilm-core"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "anyhow",
  "blas-src",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-gpu"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "accelerate-src",
  "blas-src",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-io"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-math"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "byteorder",
  "half",
@@ -2068,12 +2068,14 @@ dependencies = [
  "rand_mt",
  "rayon",
  "rustfft",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "spektrafilm-model"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "rand",
  "rand_distr",
@@ -2088,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "spektrafilm-native"
-version = "0.21.0"
+version = "0.22.1"
 dependencies = [
  "anyhow",
  "image",

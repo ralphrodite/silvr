@@ -95,6 +95,14 @@ fn case(stock: &str) -> Case {
         blur_dye_clouds_um: g["blur_dye_clouds_um"].as_f64().unwrap(),
         micro_structure: lanes(&f64s(&g["micro_structure"]))[..2].try_into().unwrap(),
         seed: 0,
+        amount: 1.0,
+        luma_grain: 0.0,
+        clump_spread: 0.0,
+        clump_range: 4.0,
+        sparkle: 0.0,
+        scan_usm: None,
+        scan_blur: 0.0,
+        pixel_scale: 1.0,
     };
     Case {
         curves: GrainCurves::new(total, &layers),

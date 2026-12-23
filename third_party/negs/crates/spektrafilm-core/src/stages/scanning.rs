@@ -226,7 +226,94 @@ pub fn scan(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
-    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None)
+    scan_tiled(density_cmy, profile, params, backend, color_ref, gamut, None, None, 1.0)
+}
+
+/// Colorimetric film scan to unclamped linear Rec.709 (sRGB primaries, D65),
+/// with no glare, gamut compression, blur, sharpening, or output curve.
+/// Used for slides and B&W reversal films entering the lab-scanner back end.
+pub(crate) fn scan_film_linear_rec709(
+    density_cmy: ImageBuf,
+    film: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    color_ref: &crate::color_reference::ColorReference,
+) -> ImageBuf {
+    let channel_density: Vec<[f64; 3]> = film
+        .data
+        .channel_density
+        .iter()
+        .map(|row| {
+            [
+                row.first().copied().unwrap_or(0.0),
+                row.get(1).copied().unwrap_or(0.0),
+                row.get(2).copied().unwrap_or(0.0),
+            ]
+        })
+        .collect();
+    let base_density = crate::bases::film_base_density(film, params);
+    let illuminant: Vec<f64> =
+        crate::illuminants::select_illuminant_f64(&film.info.viewing_illuminant).into_owned();
+    let n_wl = illuminant
+        .len()
+        .min(channel_density.len())
+        .min(spectral::N_WAVELENGTHS);
+    let (normalization, viewing_white) = scan_normalization_and_white(&illuminant, n_wl);
+    let rec709 = RgbColourspace::output("sRGB");
+    let adapt = output_adaptation(viewing_white, rec709, params.settings.output_adaptation);
+    if color_ref.has_remap() {
+        scan_spectral_log_xyz(
+            density_cmy,
+            &channel_density,
+            &base_density,
+            &illuminant,
+            normalization,
+            &adapt,
+            &rec709.xyz_to_rgb,
+            None,
+            color_ref,
+        )
+    } else {
+        backend.scan_spectral(
+            &density_cmy,
+            &channel_density,
+            &base_density,
+            &illuminant,
+            normalization,
+            &adapt,
+            &rec709.xyz_to_rgb,
+        )
+    }
+}
+
+/// A scanner length in the export's pixels, in this frame's
+/// ([`Pipeline::with_pixel_scale`](crate::pipeline::Pipeline::with_pixel_scale)).
+pub(crate) fn sigma_px(sigma: f32, pixel_scale: f64) -> f32 {
+    if pixel_scale >= 1.0 {
+        return sigma;
+    }
+    spektrafilm_model::preview_scale::sigma(sigma as f64, pixel_scale) as f32
+}
+
+/// The glare's roughness and blur in a frame `pixel_scale` the export's size.
+/// Its unevenness is drawn per pixel with one spread whatever the pixel's
+/// size, so a reduced frame's is weakened to what averaging leaves of it.
+pub(crate) fn glare_px(
+    glare: &crate::params::GlareParams,
+    scanner: &crate::params::ScannerParams,
+    pixel_scale: f64,
+) -> (f32, f32) {
+    if pixel_scale >= 1.0 {
+        return (glare.roughness, glare.blur);
+    }
+    let [usm_sigma, usm_amount] = scanner.unsharp_mask.map(f64::from);
+    let filters = spektrafilm_model::preview_scale::NoiseFilters {
+        blurs: vec![glare.blur.max(0.0) as f64, scanner.lens_blur.max(0.0) as f64],
+        unsharp: if usm_sigma > 0.0 && usm_amount > 0.0 { vec![[usm_sigma, usm_amount]] } else { Vec::new() },
+        bands: Vec::new(),
+    };
+    let spread = pixel_scale * spektrafilm_model::preview_scale::noise_gain(&filters, pixel_scale);
+    ((glare.roughness as f64 * spread) as f32, sigma_px(glare.blur, pixel_scale))
 }
 
 pub(crate) fn scan_tiled(
@@ -237,6 +324,8 @@ pub(crate) fn scan_tiled(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
     tile: Option<(u32, u32, u32, u32)>,
+    light: Option<&[f32]>,
+    pixel_scale: f64,
 ) -> ImageBuf {
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
@@ -320,6 +409,12 @@ pub(crate) fn scan_tiled(
         rgb
     };
 
+    // Dodging and burning a scan with no paper (`crate::dodge_burn`): its
+    // linear light, before glare, gamut compression and the output's curve.
+    if let Some(light) = light {
+        multiply_light(&mut rgb, light);
+    }
+
     // White/black correction is fully handled by color_ref's XYZ luminance
     // remap (applied inside the scan paths above). For the combos where no
     // remap is built we apply nothing: scan_film+negative because upstream
@@ -339,6 +434,7 @@ pub(crate) fn scan_tiled(
         &params.print_render.glare
     };
     if glare.active && glare.percent > 0.0 {
+        let (roughness, blur) = glare_px(glare, &params.scanner, pixel_scale);
         // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
         // Use the unnormalized integration here — the scaling cancels because we apply M next.
         let mut illu_xyz = [0.0f64; 3];
@@ -379,8 +475,8 @@ pub(crate) fn scan_tiled(
                 rgb.width,
                 rgb.height,
                 glare.percent,
-                glare.roughness,
-                glare.blur,
+                roughness,
+                blur,
                 42,
                 (ox, oy, fw),
             )
@@ -389,8 +485,8 @@ pub(crate) fn scan_tiled(
                 rgb.width,
                 rgb.height,
                 glare.percent,
-                glare.roughness,
-                glare.blur,
+                roughness,
+                blur,
                 42, // fixed seed for reproducible parity tests; Python uses np.random which differs
             )
         };
@@ -410,7 +506,7 @@ pub(crate) fn scan_tiled(
 
     // Lens blur
     if params.scanner.lens_blur > 0.0 {
-        rgb = backend.gaussian_blur_owned(rgb, params.scanner.lens_blur);
+        rgb = backend.gaussian_blur_owned(rgb, sigma_px(params.scanner.lens_blur, pixel_scale));
     }
 
     // Colour noise reduction: the scanner software's, before it sharpens.
@@ -422,7 +518,7 @@ pub(crate) fn scan_tiled(
     // Unsharp mask
     let [usm_sigma, usm_amount] = params.scanner.unsharp_mask;
     if usm_sigma > 0.0 && usm_amount > 0.0 {
-        rgb = spektrafilm_model::diffusion::apply_unsharp_mask(rgb, usm_sigma, usm_amount, backend);
+        rgb = spektrafilm_model::diffusion::apply_unsharp_mask(rgb, sigma_px(usm_sigma, pixel_scale), usm_amount, backend);
     }
 
     if params.io.output_cctf_encoding {
@@ -430,6 +526,16 @@ pub(crate) fn scan_tiled(
     }
 
     rgb
+}
+
+/// Each pixel's three values times its `light`.
+pub(crate) fn multiply_light(rgb: &mut ImageBuf, light: &[f32]) {
+    assert_eq!(light.len(), rgb.pixel_count(), "one light value per pixel");
+    rgb.data.par_chunks_exact_mut(3).zip(light.par_iter()).for_each(|(px, &m)| {
+        for v in px {
+            *v = from_f64(*v as f64 * f64::from(m));
+        }
+    });
 }
 
 /// The scan's CCTF encoding, without a clip: like Python, the scan returns

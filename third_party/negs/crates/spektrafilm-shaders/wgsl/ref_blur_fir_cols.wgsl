@@ -19,7 +19,11 @@
 struct Params {
     width: u32,
     height: u32,
-    accumulate: u32, // 1: output += scale * blur, 0: output = scale * blur
+    // 0: output = scale * blur
+    // 1: output += scale * blur
+    // 2: output = max(scale * blur, 0.0)
+    // 3: output = (1.0 + scale) * output - scale * blur (in-place unsharp)
+    accumulate: u32,
     radius: u32,     // largest radius of the active channels, ≤ MAX_RADIUS
     mask: vec4<u32>,
     scale: vec4<f32>,
@@ -62,10 +66,15 @@ fn store(x: u32, y: u32, sum: vec3<f32>) {
     let idx = (y * params.width + x) * 3u;
     for (var c = 0u; c < 3u; c++) {
         if params.mask[c] != 0u {
-            if params.accumulate != 0u {
-                output[idx + c] += params.scale[c] * sum[c];
+            let sc = params.scale[c];
+            if params.accumulate == 1u {
+                output[idx + c] += sc * sum[c];
+            } else if params.accumulate == 2u {
+                output[idx + c] = max(sc * sum[c], 0.0);
+            } else if params.accumulate == 3u {
+                output[idx + c] = (1.0 + sc) * output[idx + c] - sc * sum[c];
             } else {
-                output[idx + c] = params.scale[c] * sum[c];
+                output[idx + c] = sc * sum[c];
             }
         }
     }

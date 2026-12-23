@@ -33,7 +33,7 @@ const NAN: &str = "\u{1}NaN";
 
 /// GUI-state sections whose keys are the Negs group's: params_mapper copies
 /// them whole.
-const SECTIONS: [(&str, &str); 14] = [
+const SECTIONS: [(&str, &str); 16] = [
     ("grain", "film_render.grain"),
     ("halation", "film_render.halation"),
     ("couplers", "film_render.dir_couplers"),
@@ -46,6 +46,8 @@ const SECTIONS: [(&str, &str); 14] = [
     ("enlarger_diffusion", "enlarger.diffusion_filter"),
     ("glare", "print_render.glare"),
     ("scanner", "scanner"),
+    ("lab_scan", "lab_scan"),
+    ("vignette", "vignette"),
     ("input_gamut_compress", "io.input_gamut_compress"),
     ("output_gamut_compress", "io.output_gamut_compress"),
 ];
@@ -131,6 +133,9 @@ pub fn import(text: &str, data_dir: &Path) -> Result<Preset, String> {
     let paper_stock = load_stock(data_dir, &paper, true)?;
     let mut params = translate(&state)?;
     check(&state, &params)?;
+    params.settings.rgb_to_raw_method =
+        crate::spectral_service::canonical_upsampling_identifier(&params.settings.rgb_to_raw_method)
+            .to_string();
     params.film_render.development_time = listed_time(&film_stock, params.film_render.development_time);
     params.print_render.development_time = listed_time(&paper_stock, params.print_render.development_time);
     Ok(Preset { film, paper, params })
@@ -154,12 +159,13 @@ fn listed_time(stock: &Profile, time: Option<f64>) -> Option<f64> {
 /// interpretation in [`KEPT`], all that decides how the scan is read: a
 /// new white balance would need the base found again). A preset brings
 /// the look and the paper (the film it's read as is the caller's to keep).
-pub const KEPT_NEGATIVE: [&str; 6] = [
+pub const KEPT_NEGATIVE: [&str; 7] = [
     "io.raw_white_balance",
     "film_render.base",
     "enlarger.m_filter_shift",
     "enlarger.y_filter_shift",
     "enlarger.print_exposure",
+    "lab_scan.keys",
     "io.scan_film",
 ];
 
@@ -305,7 +311,12 @@ fn parse(text: &str) -> Result<Value, String> {
 /// state, beside Python's keys in the section that holds their group.
 /// Python's loader ignores keys it doesn't know, so files Negs writes still
 /// open there (without these); files that lack them get Negs's defaults.
-const NEGS_EXTENSIONS: [(&str, &str); 2] = [
+const NEGS_EXTENSIONS: [(&str, &str); 7] = [
+    ("grain", "amount"),
+    ("grain", "luma_grain"),
+    ("grain", "clumping"),
+    ("grain", "clump_range"),
+    ("grain", "sparkle"),
     ("scanner", "chroma_noise_reduction"),
     ("scanner", "chroma_noise_radius_um"),
 ];
@@ -321,6 +332,14 @@ fn default_state() -> &'static Value {
             let value = get(&defaults, &path).expect("extensions are Negs params").clone();
             state[section].as_object_mut().expect("extension sections exist").insert(key.into(), value);
         }
+        state.as_object_mut().expect("GUI state is an object").insert(
+            "lab_scan".into(),
+            defaults["lab_scan"].clone(),
+        );
+        state.as_object_mut().expect("GUI state is an object").insert(
+            "vignette".into(),
+            defaults["vignette"].clone(),
+        );
         state
     })
 }
@@ -542,6 +561,7 @@ fn check(state: &Value, params: &RuntimeParams) -> Result<(), String> {
     crate::spectral_service::upsampling_method(&params.settings.rgb_to_raw_method)
         .map_err(|_| format!("Unknown spectral upsampling “{}”.", params.settings.rgb_to_raw_method))?;
     params.io.raw_white_balance.validate().map_err(|e| format!("{e}."))?;
+    params.vignette.validate().map_err(|e| format!("{e}."))?;
     Ok(())
 }
 
@@ -757,6 +777,17 @@ mod tests {
     }
 
     #[test]
+    fn replaced_upsamplers_canonicalise_on_import() {
+        for old in ["athanor2026beta1", "athanor2026beta2", "athanor2026beta2_1"] {
+            let text = format!(r#"{{"input_image": {{"rgb_to_raw_method": "{old}"}}}}"#);
+            let preset = import(&text, &data_dir()).unwrap_or_else(|e| panic!("{old}: {e}"));
+            assert_eq!(preset.params.settings.rgb_to_raw_method, "athanor2027");
+        }
+        let preset = import(r#"{"input_image": {"rgb_to_raw_method": "arctic2026alpha02"}}"#, &data_dir()).unwrap();
+        assert_eq!(preset.params.settings.rgb_to_raw_method, "arctic2026beta04");
+    }
+
+    #[test]
     fn applying_keeps_the_photograph_s_settings() {
         let preset = import(DEFAULT_GUI_STATE, &data_dir()).unwrap();
         let mut current = RuntimeParams::default();
@@ -853,6 +884,57 @@ mod tests {
         assert_eq!(p.scanner.chroma_noise_radius_um, RuntimeParams::default().scanner.chroma_noise_radius_um);
         let error = import(r#"{"scanner": {"chroma_noise_reduction": "lots"}}"#, &data).unwrap_err();
         assert!(error.contains("scanner.chroma_noise_reduction"), "{error}");
+    }
+
+    #[test]
+    fn lab_scan_travels_in_presets() {
+        let data = data_dir();
+        let mut params = RuntimeParams::default();
+        params.lab_scan.active = true;
+        params.lab_scan.scanner = crate::params::LabScannerModel::Frontier;
+        params.lab_scan.keys.d = 2.0;
+        params.lab_scan.hypertone = Some(40.0);
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let p = import(&text, &data).unwrap().params;
+        assert!(p.lab_scan.active);
+        assert_eq!(p.lab_scan.scanner, crate::params::LabScannerModel::Frontier);
+        assert_eq!(p.lab_scan.keys.d, 2.0);
+        assert_eq!(p.lab_scan.hypertone, Some(40.0));
+        // A Python file has no lab_scan section -> stays off.
+        let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap().params;
+        assert!(!legacy.lab_scan.active);
+    }
+
+    #[test]
+    fn vignette_travels_in_presets() {
+        let data = data_dir();
+        let mut params = RuntimeParams::default();
+        params.vignette = spektrafilm_io::vignette::VignetteParams {
+            amount: -35.0,
+            midpoint: 40.0,
+            roundness: -20.0,
+            feather: 65.0,
+        };
+        let text = export("kodak_gold_200", "kodak_portra_endura", &params, &data).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["vignette"]["amount"], -35.0);
+        assert_eq!(file["vignette"]["midpoint"], 40.0);
+        let imported = import(&text, &data).unwrap();
+        assert_eq!(imported.params.vignette, params.vignette);
+
+        // Applying a preset updates the photograph's vignette.
+        let current = RuntimeParams::default();
+        let applied = apply(&imported.params, &current);
+        assert_eq!(applied.vignette, params.vignette);
+
+        // Legacy presets without vignette default to off (0) and clear any existing vignette.
+        let legacy = import(r#"{"scanner": {"lens_blur": 0.5}}"#, &data).unwrap();
+        assert!(legacy.params.vignette.is_identity());
+        assert!(apply(&legacy.params, &applied).vignette.is_identity());
+
+        // Out-of-range vignette values are refused.
+        let error = import(r#"{"vignette": {"amount": 200}}"#, &data).unwrap_err();
+        assert!(error.contains("vignette.amount"), "{error}");
     }
 
     #[test]

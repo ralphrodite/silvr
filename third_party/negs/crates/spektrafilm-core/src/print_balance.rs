@@ -43,6 +43,8 @@ pub fn solve_neutral_filter_shifts(
     // filmed even when the photograph is a scanned negative.
     p.workflow = Default::default();
     p.io.scan_film = false;
+    // A lab scanner has no enlarger to balance: solve for the paper.
+    p.lab_scan.active = false;
     p.settings.use_enlarger_lut = false;
     p.settings.use_scanner_lut = false;
     p.io.output_cctf_encoding = false;
@@ -56,6 +58,7 @@ pub fn solve_neutral_filter_shifts(
     p.io.photo_long_side_px = None;
     p.io.upscale_factor = 1.0;
     p.post = Default::default();
+    p.vignette = Default::default();
     let x0 = [
         p.enlarger.m_filter_shift as f64,
         p.enlarger.y_filter_shift as f64,

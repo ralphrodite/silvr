@@ -16,9 +16,9 @@
 mod dng;
 mod vendor;
 
-pub(crate) use dng::{ChannelGainLayout, ChannelGainSampler, GainMaps};
+pub(crate) use dng::GainMaps;
 #[cfg(test)]
-pub(crate) use dng::parse_gain_maps;
+pub(crate) use dng::{ChannelGainLayout, ChannelGainSampler, parse_gain_maps};
 
 use std::path::Path;
 
@@ -131,10 +131,29 @@ pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource) -> Option<Pr
     .and_then(Profile::effective)
 }
 
-pub(crate) fn read_gain_maps_from(src: &rawler::rawsource::RawSource) -> Option<GainMaps> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dng::read_gain_maps(src)))
-        .ok()
-        .flatten()
+pub(crate) fn read_profile_and_gain_maps_from(
+    src: &rawler::rawsource::RawSource,
+) -> (Option<Profile>, Option<GainMaps>) {
+    // rawler's parsers guard against malformed files with panics in places.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let buf = src.buf();
+        if buf.starts_with(b"FUJIFILM") {
+            return (vendor::fujifilm(src), None);
+        }
+        // Panasonic's TIFF magic is 0x55; Olympus's is "RO" or "RS".
+        if buf.starts_with(b"IIU\0") {
+            return (vendor::panasonic(src), None);
+        }
+        if matches!(buf.get(0..4), Some(b"IIRO" | b"IIRS" | b"MMOR")) {
+            return (vendor::olympus(src), None);
+        }
+        let (dng_profile, gain_maps) = dng::read_profile_and_gain_maps(src);
+        let profile = dng_profile.or_else(|| vendor::sony(src));
+        (profile, gain_maps)
+    }))
+    .ok()
+    .map(|(profile, gain_maps)| (profile.and_then(Profile::effective), gain_maps))
+    .unwrap_or((None, None))
 }
 
 /// Apply `profile` to a developed, unoriented image in place. `area` places a

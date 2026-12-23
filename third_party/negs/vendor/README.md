@@ -70,3 +70,51 @@ defines none of LibRaw's optional features (OpenMP, zlib, JPEG, LCMS).
 To update: download the new snapshot, replace the kept directories and files,
 and check `crates/negs-libraw/src/shim.cpp` against `libraw/libraw.h` (it
 overrides the Nikon HE tile loops, `nikonhe_decode_loop1`–`3`).
+
+## xattr 0.2.3
+
+[xattr](https://github.com/Stebalien/xattr) (MIT/Apache-2.0, see
+`xattr/LICENSE-*`) from crates.io, patched in through `[patch.crates-io]` in
+`app/Cargo.toml`. GPUI's HTTP client reads tar files with `zed-async-tar`,
+which pins xattr 0.2. That version names `libc::ENOATTR`, which libc 0.2.187+
+dropped on Linux (it was an alias of `ENODATA`), so the GPUI app didn't build
+on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
+
+## gpui 0.2.2
+
+[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
+(Apache-2.0, see `gpui/LICENSE-APACHE`) from crates.io, patched in through
+`[patch.crates-io]` in `app/Cargo.toml`. Kept: `src`, `build.rs`, `docs`,
+`resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
+sample code and images) and their `[[example]]` entries in `Cargo.toml`.
+
+Five changes, each marked `Negs:`.
+
+In `src/platform/linux/wayland/window.rs`: a
+Wayland window goes back to its floating size when the compositor un-tiles
+it without a size. GNOME sends a 0×0 configure ("the client picks") for
+Super+Down on a tiled window and for a drag off the screen edge, and GPUI
+kept the tiled size, so Negs stayed half the screen wide. Un-maximising a
+window that was tiled first gave the tiled size back too. `window_bounds` now
+holds only untiled sizes, as GTK's floating size does, and is used for those
+configures; an explicit size from the compositor still wins.
+
+In `src/window.rs`: `Window::paint_glyph_sideways`, a glyph turned a quarter
+clockwise, for the words on the inspector's side tabs. The shaders already
+take a transformation; only `paint_glyph` didn't. And `DispatchEventResult` is
+public, as `dispatch_event` already was, so `app/src/bench.rs` can call it.
+
+In `src/platform/windows/events.rs`: the top edge of a window with our own
+title bar resizes it (diagonally at the corners over the side frames). The title bar's drag and caption
+areas were hit-tested first, so dragging the edge moved the window. A press
+there also no longer reaches the app, where a view could take it. Upstream
+(`gpui_platform_windows` 0.3.0) has the hit-test order; it does not skip the
+press.
+
+In the same file: a press on a title bar area is only the app's if a listener
+stops propagation, not if it merely prevented the default, which the window's
+focus grab does on every click. GPUI 0.3.0 does the same.
+
+To update: take the new crate from `~/.cargo/registry/src/*/gpui-*`, drop
+`examples` and the `[[example]]` tables, and carry the `Negs:` changes over
+(or drop one once GPUI does the same).

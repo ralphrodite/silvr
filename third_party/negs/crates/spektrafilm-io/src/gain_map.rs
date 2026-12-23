@@ -62,6 +62,49 @@ pub(crate) struct GainMap {
     gains: Vec<f32>,
 }
 
+impl GainMap {
+    /// Silvr: builds a List2 [`GainMap`] from a `lens::GainMaps` entry (e.g. after `keeping_falloff`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_list2(
+        top: usize,
+        left: usize,
+        bottom: usize,
+        right: usize,
+        plane: usize,
+        planes: usize,
+        row_pitch: usize,
+        col_pitch: usize,
+        points_v: usize,
+        points_h: usize,
+        spacing_v: f64,
+        spacing_h: f64,
+        origin_v: f64,
+        origin_h: f64,
+        map_planes: usize,
+        gains: Vec<f32>,
+    ) -> Self {
+        Self {
+            stage: OpcodeStage::List2,
+            top,
+            left,
+            bottom,
+            right,
+            plane,
+            planes,
+            row_pitch,
+            col_pitch,
+            points_v,
+            points_h,
+            spacing_v,
+            spacing_h,
+            origin_v,
+            origin_h,
+            map_planes,
+            gains,
+        }
+    }
+}
+
 /// Read all valid `GainMap` opcodes from a DNG's `OpcodeList2` and
 /// `OpcodeList3` tags.
 ///
@@ -417,25 +460,51 @@ pub(crate) fn apply_cfa_strip(
         let inv_h = 1.0 / (bottom - top) as f64;
         let inv_w = 1.0 / (right - left) as f64;
         let mp = map.map_planes;
+        let cols: Vec<(usize, usize, usize, f32, f32)> = (first_col..col_hi)
+            .step_by(map.col_pitch)
+            .map(|col| {
+                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
+                (active.p.x + col, c0 * mp, c1 * mp, 1.0 - fc, fc)
+            })
+            .collect();
 
-        for row in (first_row..row_hi).step_by(map.row_pitch) {
-            let local_y = active.p.y + row - strip_y0;
-            let row_slice = &mut strip[local_y * sensor_width..(local_y + 1) * sensor_width];
+        let apply_row = |row: usize, row_slice: &mut [f32]| {
             let v = ((row - top) as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
             let row0_base = r0 * map.points_h * mp;
             let row1_base = r1 * map.points_h * mp;
             let one_minus_fr = 1.0 - fr;
 
-            for col in (first_col..col_hi).step_by(map.col_pitch) {
-                let h = ((col - left) as f64 + 0.5) * inv_w;
-                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
-                let one_minus_fc = 1.0 - fc;
+            for &(dst_x, c0_mp, c1_mp, one_minus_fc, fc) in &cols {
                 let top_g =
-                    map.gains[row0_base + c0 * mp] * one_minus_fc + map.gains[row0_base + c1 * mp] * fc;
+                    map.gains[row0_base + c0_mp] * one_minus_fc + map.gains[row0_base + c1_mp] * fc;
                 let bot_g =
-                    map.gains[row1_base + c0 * mp] * one_minus_fc + map.gains[row1_base + c1 * mp] * fc;
-                row_slice[active.p.x + col] *= top_g * one_minus_fr + bot_g * fr;
+                    map.gains[row1_base + c0_mp] * one_minus_fc + map.gains[row1_base + c1_mp] * fc;
+                row_slice[dst_x] *= top_g * one_minus_fr + bot_g * fr;
+            }
+        };
+
+        if row_hi - first_row > 128 {
+            use rayon::prelude::*;
+            strip
+                .par_chunks_exact_mut(sensor_width)
+                .enumerate()
+                .for_each(|(local_y, row_slice)| {
+                    let sensor_y = strip_y0 + local_y;
+                    if let Some(row) = sensor_y.checked_sub(active.p.y)
+                        && row >= first_row
+                        && row < row_hi
+                        && (row - first_row).is_multiple_of(map.row_pitch)
+                    {
+                        apply_row(row, row_slice);
+                    }
+                });
+        } else {
+            for row in (first_row..row_hi).step_by(map.row_pitch) {
+                let local_y = active.p.y + row - strip_y0;
+                let row_slice = &mut strip[local_y * sensor_width..(local_y + 1) * sensor_width];
+                apply_row(row, row_slice);
             }
         }
     }
@@ -515,6 +584,15 @@ pub(crate) fn apply_cfa_post_demosaic(
         let inv_w = 1.0 / (right - left) as f64;
         let c_start = map.plane;
         let c_end = (map.plane + map.planes).min(3);
+        let cols: Vec<(usize, usize, usize, f32)> = (first_col..col_hi)
+            .step_by(map.col_pitch)
+            .map(|col| {
+                let local_x = active.p.x + col - rect_x0;
+                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
+                (local_x, c0, c1, fc)
+            })
+            .collect();
 
         for row in (first_row..row_hi).step_by(map.row_pitch) {
             let local_y = active.p.y + row - rect_y0;
@@ -522,10 +600,7 @@ pub(crate) fn apply_cfa_post_demosaic(
             let v = ((row - top) as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
 
-            for col in (first_col..col_hi).step_by(map.col_pitch) {
-                let local_x = active.p.x + col - rect_x0;
-                let h = ((col - left) as f64 + 0.5) * inv_w;
-                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
+            for &(local_x, c0, c1, fc) in &cols {
                 let px = &mut rgb.data[row_base + local_x];
                 for c in c_start..c_end {
                     let mp = if map.map_planes == 1 { 0 } else { c - c_start };
@@ -598,6 +673,15 @@ fn apply_rgb_rect_filtered(
         let inv_w = 1.0 / (right - left) as f64;
         let c_start = map.plane;
         let c_end = (map.plane + map.planes).min(3);
+        let cols: Vec<(usize, usize, usize, f32)> = (first_col..col_hi)
+            .step_by(map.col_pitch)
+            .map(|col| {
+                let local_x = active.p.x + col - rect_x0;
+                let h = ((col - left) as f64 + 0.5) * inv_w;
+                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
+                (local_x * 3, c0, c1, fc)
+            })
+            .collect();
 
         for row in (first_row..row_hi).step_by(map.row_pitch) {
             let local_y = active.p.y + row - rect_y0;
@@ -605,11 +689,7 @@ fn apply_rgb_rect_filtered(
             let v = ((row - top) as f64 + 0.5) * inv_h;
             let (r0, r1, fr) = axis_index(v, map.origin_v, map.spacing_v, map.points_v);
 
-            for col in (first_col..col_hi).step_by(map.col_pitch) {
-                let local_x = active.p.x + col - rect_x0;
-                let h = ((col - left) as f64 + 0.5) * inv_w;
-                let (c0, c1, fc) = axis_index(h, map.origin_h, map.spacing_h, map.points_h);
-                let base = local_x * 3;
+            for &(base, c0, c1, fc) in &cols {
                 for c in c_start..c_end {
                     let mp = if map.map_planes == 1 { 0 } else { c - c_start };
                     row_slice[base + c] *= map.sample_at(r0, r1, fr, c0, c1, fc, mp);
