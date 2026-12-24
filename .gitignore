@@ -26,3 +26,7 @@ app/src/main/jniLibs/
 # Local AI editor settings
 .claude/settings.local.json
 .impeccable/
+
+# Python bytecode caches (tools/build)
+__pycache__/
+*.pyc

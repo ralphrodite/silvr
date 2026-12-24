@@ -1,0 +1,116 @@
+name: Auto Release
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Compute the next release decision without tagging or publishing"
+        type: boolean
+        default: true
+      force:
+        description: "Override commit-count thresholds for this manual run"
+        type: choice
+        default: "none"
+        options:
+          - "none"
+          - "beta"
+          - "stable"
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  decide:
+    name: Evaluate Release Thresholds
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.calc.outputs.publish }}
+      tag: ${{ steps.calc.outputs.tag }}
+      commit_sha: ${{ steps.calc.outputs.commit_sha }}
+      version_name: ${{ steps.calc.outputs.version_name }}
+      version_code: ${{ steps.calc.outputs.version_code }}
+      prerelease: ${{ steps.calc.outputs.prerelease }}
+    steps:
+      - name: Check out full git history
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Fetch release tags
+        run: git fetch --tags --force
+
+      - name: Decide beta or stable release
+        id: calc
+        env:
+          BETA_COMMITS: ${{ vars.AUTO_RELEASE_BETA_COMMITS || '5' }}
+          STABLE_COMMITS: ${{ vars.AUTO_RELEASE_STABLE_COMMITS || '15' }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_MODE: ${{ inputs.force || 'none' }}
+        run: |
+          OUT_FILE="${RUNNER_TEMP}/release_decision.env"
+          : > "$OUT_FILE"
+          python3 tools/build/auto_release.py decide \
+            --ref HEAD \
+            --beta-commits "$BETA_COMMITS" \
+            --stable-commits "$STABLE_COMMITS" \
+            --force "$FORCE_MODE" \
+            --github-output "$OUT_FILE"
+
+          cat "$OUT_FILE" >> "$GITHUB_OUTPUT"
+
+          SHOULD_RELEASE="$(grep '^should_release=' "$OUT_FILE" | cut -d= -f2-)"
+          TAG="$(grep '^tag=' "$OUT_FILE" | cut -d= -f2-)"
+          VERSION_NAME="$(grep '^version_name=' "$OUT_FILE" | cut -d= -f2-)"
+          VERSION_CODE="$(grep '^version_code=' "$OUT_FILE" | cut -d= -f2-)"
+          PRERELEASE="$(grep '^prerelease=' "$OUT_FILE" | cut -d= -f2-)"
+          LAST_ANY="$(grep '^last_any=' "$OUT_FILE" | cut -d= -f2-)"
+          LAST_STABLE="$(grep '^last_stable=' "$OUT_FILE" | cut -d= -f2-)"
+          SINCE_ANY="$(grep '^commits_since_any=' "$OUT_FILE" | cut -d= -f2-)"
+          SINCE_STABLE="$(grep '^commits_since_stable=' "$OUT_FILE" | cut -d= -f2-)"
+          REASON="$(grep '^reason=' "$OUT_FILE" | cut -d= -f2-)"
+
+          PUBLISH="false"
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN" == "true" ]]; then
+              PUBLISH="false"
+            else
+              PUBLISH="true"
+            fi
+          fi
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Auto Release Decision"
+            echo "- **Publish:** \`${PUBLISH}\` (dry_run: \`${DRY_RUN:-false}\`, force: \`${FORCE_MODE}\`)"
+            echo "- **Tag:** \`${TAG:-none}\` (prerelease: \`${PRERELEASE}\`, versionName: \`${VERSION_NAME:-n/a}\`, versionCode: \`${VERSION_CODE:-n/a}\`)"
+            echo "- **Commits since last tag (\`${LAST_ANY:-none}\`):** ${SINCE_ANY} / ${BETA_COMMITS}"
+            echo "- **Commits since last stable (\`${LAST_STABLE:-none}\`):** ${SINCE_STABLE} / ${STABLE_COMMITS}"
+            echo "- **Reason:** ${REASON}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Build & Publish Release
+    needs: decide
+    if: needs.decide.outputs.publish == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.decide.outputs.tag }}
+      commit_sha: ${{ needs.decide.outputs.commit_sha }}
+      create_tag: true
+      publish_release: true
+    secrets: inherit

@@ -42,8 +42,10 @@ android {
         applicationId = "app.silvr"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.environmentVariable("APP_VERSION_CODE").orNull
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+        versionName = providers.environmentVariable("APP_VERSION_NAME").orNull
+            ?.takeIf(String::isNotBlank) ?: "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Silvr's film engine (libnegs.so) is arm64-only; skip unused x86/armeabi-v7a dependency libs.

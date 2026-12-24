@@ -37,6 +37,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Run build tool tests
+        run: python3 -m unittest discover -s tools/build -p "test_*.py" -v
+
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
