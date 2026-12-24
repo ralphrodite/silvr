@@ -70,6 +70,8 @@ android {
                         storePassword = props.getProperty("storePassword")
                         keyAlias = props.getProperty("keyAlias")
                         keyPassword = props.getProperty("keyPassword")
+                        enableV2Signing = true
+                        enableV3Signing = true
                     }
                 }
                 envStore != null -> {
@@ -78,6 +80,8 @@ android {
                         storePassword = System.getenv("SIGNING_STORE_PASSWORD")
                         keyAlias = System.getenv("SIGNING_KEY_ALIAS")
                         keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+                        enableV2Signing = true
+                        enableV3Signing = true
                     }
                 }
                 else -> {
