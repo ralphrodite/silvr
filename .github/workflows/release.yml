@@ -112,7 +112,23 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Build native negs engine (arm64-v8a)
-        run: bash tools/build/build_engine.sh android
+        run: |
+          bash tools/build/build_engine.sh android
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(
+              ["readelf", "-W", "-l", "app/src/main/jniLibs/arm64-v8a/libnegs.so"],
+              text=True,
+          )
+          loads = [line for line in out.splitlines() if re.match(r"^\s*LOAD\s+", line)]
+          assert loads, "No ELF PT_LOAD segments found in libnegs.so"
+          for line in loads:
+              align = int(line.split()[-1], 0)
+              print(f"PT_LOAD align={hex(align)}: {line.strip()}")
+              if align < 0x4000:
+                  print(f"Error: libnegs.so PT_LOAD alignment {hex(align)} < 0x4000 (16 KB)", file=sys.stderr)
+                  sys.exit(1)
+          PY
 
       - name: Run unit tests & lint
         run: |
@@ -135,10 +151,14 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Prepare release artifacts & checksums
+      - name: Prepare & verify release artifacts & checksums
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/silvr-${RELEASE_TAG}-arm64-v8a.apk"
+          APK="dist/silvr-${RELEASE_TAG}-arm64-v8a.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          BT="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1 | xargs dirname)"
+          "$BT/apksigner" verify --verbose --min-sdk-version 29 --max-sdk-version 37 "$APK"
+          "$BT/zipalign" -c -P 16 4 "$APK"
           (cd dist && sha256sum "silvr-${RELEASE_TAG}-arm64-v8a.apk" > SHA256SUMS.txt)
 
       - name: Create and push release tag (automated releases)

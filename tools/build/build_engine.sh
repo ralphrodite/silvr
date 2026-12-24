@@ -72,7 +72,7 @@ if [[ ! -x "$CLANG" ]]; then
 fi
 
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=--target=${TARGET}${API}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=--target=${TARGET}${API} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 export CC_aarch64_linux_android="$BIN/${TARGET}${API}-clang"
 export CXX_aarch64_linux_android="$BIN/${TARGET}${API}-clang++"
 export AR_aarch64_linux_android="$BIN/llvm-ar"

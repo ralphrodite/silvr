@@ -41,7 +41,7 @@ if (-not (Test-Path $clang)) { throw "NDK clang not found at $clang" }
 
 $target = "aarch64-linux-android"
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
-$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=--target=$target$api"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=--target=$target$api -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 $env:CC_aarch64_linux_android = Join-Path $bin "$target$api-clang.cmd"
 $env:CXX_aarch64_linux_android = Join-Path $bin "$target$api-clang++.cmd"
 $env:AR_aarch64_linux_android = Join-Path $bin "llvm-ar.exe"
