@@ -9,7 +9,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,15 +17,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -56,11 +51,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import app.silvr.ui.FilmPalette
 import app.silvr.ui.FilmTheme
+import app.silvr.ui.LocalHaptics
 import app.silvr.ui.SilvrCardLabel
 import app.silvr.ui.SilvrShape
 import app.silvr.ui.SilvrSize
 import app.silvr.ui.Space
-import app.silvr.ui.LocalHaptics
 import app.silvr.ui.Symbol
 import app.silvr.ui.rememberReducedMotion
 
@@ -336,9 +331,10 @@ fun AllFilmsCard(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Bo
 }
 
 /**
- * Compact loaded-film pill on the camera deck: keeps the film carousel tucked away by default so
- * the viewfinder breathes, while showing the loaded stock's canister colours and name with a clear
- * expand chevron (and a subtle film-tint dot when the scene advisor has a suggestion).
+ * Compact loaded-film pill on the camera deck using MaterialGlass [app.silvr.glass.GlassSplitButton]:
+ * tapping the leading stock label opens/closes the quick [FilmTray], while the trailing segment
+ * toggles the tray or opens All Films directly (when [onAllFilms] is provided), trading width on
+ * press with actor/reactor spring physics.
  */
 @Composable
 fun FilmTriggerPill(
@@ -348,81 +344,67 @@ fun FilmTriggerPill(
     modifier: Modifier = Modifier,
     hasSuggestion: Boolean = false,
     enabled: Boolean = true,
+    onAllFilms: (() -> Unit)? = null,
 ) {
     val haptics = LocalHaptics.current
-    val reducedMotion = rememberReducedMotion()
     val scheme = MaterialTheme.colorScheme
-    val colorSpec = if (reducedMotion) snap<Color>() else MaterialTheme.motionScheme.fastEffectsSpec()
-    val spatialSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastSpatialSpec()
-    val container by animateColorAsState(
-        targetValue = if (expanded) scheme.secondaryContainer else scheme.surfaceContainerHigh,
-        animationSpec = colorSpec,
-        label = "filmPillBg",
-    )
-    val content by animateColorAsState(
-        targetValue = if (expanded) scheme.onSecondaryContainer else scheme.onSurface,
-        animationSpec = colorSpec,
-        label = "filmPillFg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (expanded) scheme.primary else scheme.outlineVariant,
-        animationSpec = colorSpec,
-        label = "filmPillBorder",
-    )
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
-        animationSpec = spatialSpec,
-        label = "filmPillChevron",
-    )
     val label = loaded.shortName.replace('\n', ' ')
-    FilledTonalButton(
-        onClick = {
+    app.silvr.glass.GlassSplitButton(
+        onLeadingClick = {
             haptics?.tick()
             onClick()
         },
+        checked = expanded,
+        onCheckedChange = {
+            haptics?.tick()
+            if (onAllFilms != null && !expanded) onAllFilms() else onClick()
+        },
+        modifier = modifier,
         enabled = enabled,
-        modifier = modifier
-            .defaultMinSize(minHeight = SilvrSize.ButtonHeightSmall)
-            .semantics {
-                contentDescription = "${loaded.name}. ${if (expanded) "Hide" else "Choose"} film"
-            },
-        shapes = ButtonDefaults.shapes(
-            shape = SilvrShape.Full,
-            pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+        size = app.silvr.glass.GlassButtonSize.Small,
+        colors = app.silvr.glass.GlassSplitButtonDefaults.darkGlassColors().copy(
+            leadingContainerColor = if (expanded) scheme.secondaryContainer else scheme.surfaceContainerHigh,
+            leadingContentColor = if (expanded) scheme.onSecondaryContainer else scheme.onSurface,
+            trailingContainerColor = scheme.surfaceContainerHigh,
+            trailingContentColor = scheme.onSurface,
+            checkedTrailingContainerColor = scheme.primary,
+            checkedTrailingContentColor = scheme.onPrimary,
         ),
-        colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = container,
-            contentColor = content,
-            disabledContainerColor = scheme.surfaceContainer,
-            disabledContentColor = scheme.onSurfaceVariant.copy(alpha = DISABLED_CAROUSEL_ALPHA),
-        ),
-        border = BorderStroke(Space.StateStroke, border),
-        contentPadding = PaddingValues(horizontal = Space.x3, vertical = Space.x1),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.x2),
-        ) {
-            FilmRollArt(loaded.canister, Modifier.size(SilvrSize.IconSmall), fullBleed = true)
-            Text(
-                label,
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (hasSuggestion && !expanded) {
-                Box(
-                    Modifier
-                        .size(SilvrSize.SelectedDot)
-                        .background(scheme.primary, SilvrShape.Full),
+        appearance = app.silvr.ui.SilvrGlass.LiveAppearance,
+        tintAlpha = app.silvr.ui.SilvrGlass.TintAlphaPanel,
+        leadingContentDescription = "${loaded.name}. ${if (expanded) "Hide" else "Choose"} film",
+        trailingContentDescription = if (onAllFilms != null && !expanded) "Show all films" else if (expanded) "Hide film tray" else "Show film tray",
+        trailingStateDescription = { if (it) "Film tray open" else "Film tray closed" },
+        trailingContent = { progress ->
+            if (onAllFilms != null && !expanded) {
+                Icon(
+                    painterResource(Symbol.AllFilms.res),
+                    contentDescription = null,
+                    modifier = Modifier.size(SilvrSize.IconSmall),
+                )
+            } else {
+                Icon(
+                    painterResource(Symbol.ChevronUp.res),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(SilvrSize.IconSmall)
+                        .graphicsLayer { rotationZ = 180f * progress() },
                 )
             }
-            Icon(
-                painterResource(Symbol.ChevronUp.res),
-                contentDescription = null,
-                modifier = Modifier
-                    .size(SilvrSize.IconSmall)
-                    .graphicsLayer { rotationZ = chevronRotation },
+        },
+    ) {
+        FilmRollArt(loaded.canister, Modifier.size(SilvrSize.IconSmall), fullBleed = true)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (hasSuggestion && !expanded) {
+            Box(
+                Modifier
+                    .size(SilvrSize.SelectedDot)
+                    .background(scheme.primary, SilvrShape.Full),
             )
         }
     }

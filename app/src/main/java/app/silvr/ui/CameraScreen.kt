@@ -271,8 +271,19 @@ fun CameraScreen(
     val loaded = stored.value != null
     val settings by remember { derivedStateOf { stored.value ?: SilvrSettings() } }
     val cam by s.camera.ui.collectAsState()
-    val videoRecording by s.camera.videoRecording.collectAsState()
-    val isVideoRecording = videoRecording !is VideoRecordingState.Idle
+    val videoRecordingPhase by remember(s.camera) {
+        s.camera.videoRecording
+            .map { state ->
+                when (state) {
+                    VideoRecordingState.Idle -> 0
+                    VideoRecordingState.Starting -> 1
+                    is VideoRecordingState.Recording -> 2
+                    VideoRecordingState.Stopping -> 3
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = 0)
+    val isVideoRecording = videoRecordingPhase != 0
     val photoPending by s.developer.pending.collectAsState()
     val clipPending by s.clipQueue.pending.collectAsState()
     val clipProgress by s.clipQueue.progress.collectAsState()
@@ -362,7 +373,6 @@ fun CameraScreen(
     var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var windowArea by remember { mutableStateOf<Rect?>(null) }
     var topControlsBottomPx by remember { mutableFloatStateOf(0f) }
-    val telemetry by s.camera.telemetry.collectAsState()
     val blink = remember { Animatable(0f) }
     var showGestureHint by remember { mutableStateOf(true) }
     LaunchedEffect(emptyRollNotice) {
@@ -397,7 +407,7 @@ fun CameraScreen(
         withContext(Dispatchers.IO) {
             for (st in stocks) {
                 if (!isActive) break
-                runCatching { s.luts.negs(st) }
+                runCatching { s.luts.ensureExported(st) }
                 delay(150)
             }
         }
@@ -431,7 +441,6 @@ fun CameraScreen(
     val currentStock by rememberUpdatedState(stock)
     val currentStocks by rememberUpdatedState(stocks)
     val currentIsVideo by rememberUpdatedState(isVideo)
-    val currentVideoRecording by rememberUpdatedState(videoRecording)
     val currentVideoRemainingSeconds by rememberUpdatedState(videoRemainingSeconds)
 
     val entryPermissionsLauncher = rememberLauncherForActivityResult(
@@ -653,38 +662,42 @@ fun CameraScreen(
     }
 
     var wasVideoRecording by remember { mutableStateOf(false) }
-    LaunchedEffect(videoRecording) {
-        when (val rec = videoRecording) {
-            VideoRecordingState.Idle -> {
-                recordedRotation = null
-                showPreviewCaption = false
-                if (wasVideoRecording) {
-                    wasVideoRecording = false
-                    refreshThumbnail()
+    LaunchedEffect(s.camera) {
+        s.camera.videoRecording.collect { rec ->
+            when (rec) {
+                VideoRecordingState.Idle -> {
+                    recordedRotation = null
+                    showPreviewCaption = false
+                    if (wasVideoRecording) {
+                        wasVideoRecording = false
+                        refreshThumbnail()
+                    }
                 }
-            }
-            VideoRecordingState.Starting -> {
-                wasVideoRecording = true
-                videoStartFailed = false
-                controlsOpen = false
-                filmTrayOpen = false
-                if (recordedRotation == null) recordedRotation = s.deviceRotation.value
-            }
-            is VideoRecordingState.Recording -> {
-                wasVideoRecording = true
-                videoStartFailed = false
-                controlsOpen = false
-                filmTrayOpen = false
-                // Lock the viewfinder matte to the exact orientation CameraController recorded.
-                recordedRotation = rec.deviceRotationDegrees
-                if (!s.videoPreviewCaptionShown) {
-                    s.videoPreviewCaptionShown = true
-                    showPreviewCaption = true
+                VideoRecordingState.Starting -> {
+                    wasVideoRecording = true
+                    videoStartFailed = false
+                    controlsOpen = false
+                    filmTrayOpen = false
+                    if (recordedRotation == null) recordedRotation = s.deviceRotation.value
                 }
-            }
-            VideoRecordingState.Stopping -> {
-                wasVideoRecording = true
-                showPreviewCaption = false
+                is VideoRecordingState.Recording -> {
+                    wasVideoRecording = true
+                    videoStartFailed = false
+                    controlsOpen = false
+                    filmTrayOpen = false
+                    // Lock the viewfinder matte to the exact orientation CameraController recorded.
+                    if (recordedRotation != rec.deviceRotationDegrees) {
+                        recordedRotation = rec.deviceRotationDegrees
+                    }
+                    if (!s.videoPreviewCaptionShown) {
+                        s.videoPreviewCaptionShown = true
+                        showPreviewCaption = true
+                    }
+                }
+                VideoRecordingState.Stopping -> {
+                    wasVideoRecording = true
+                    showPreviewCaption = false
+                }
             }
         }
     }
@@ -755,7 +768,9 @@ fun CameraScreen(
         val top = (rect.top / 2f).roundToInt().coerceIn(0, full.height - 1)
         val width = (rect.width / 2f).roundToInt().coerceIn(1, full.width - left)
         val height = (rect.height / 2f).roundToInt().coerceIn(1, full.height - top)
-        return Bitmap.createBitmap(full, left, top, width, height)
+        val cropped = Bitmap.createBitmap(full, left, top, width, height)
+        if (cropped !== full) full.recycle()
+        return cropped
     }
 
     fun selectFilm(nextId: String) {
@@ -982,7 +997,7 @@ fun CameraScreen(
         showGestureHint = false
         controlsOpen = false
         if (currentIsVideo) {
-            when (currentVideoRecording) {
+            when (s.camera.videoRecording.value) {
                 VideoRecordingState.Idle -> {
                     if (startingRecord) {
                         // A second press while the clip record is still being written stops the start.
@@ -1093,7 +1108,7 @@ fun CameraScreen(
         }
     }
 
-    val hdrReady = remember(telemetry, cam) { s.camera.hdrReady }
+    var hdrReady by remember(s.camera) { mutableStateOf(s.camera.hdrReady) }
     val hdrSkipped = !isVideo && settings.raw && settings.hdr && cam.ready && (settings.flash != FlashMode.Off || !hdrReady)
     val advice = stockAdviceState.value
     val adviceStock = advice?.topStock
@@ -1110,16 +1125,48 @@ fun CameraScreen(
     } else {
         null
     }
-    // Slow shutter (the user, 2026-12-01): a brief pill as the shutter turns slow, then the speed
-    // stays in the mode pill in amber. HDR and Night warn from 1/15 s, one frame (including a
-    // single-frame fallback from HDR/Night or a camera without RAW) from 1/30 s. Stills only.
-    // With shutter priority the still's speed is the held one, not the viewfinder's.
+    // Quantized telemetry collector: updates CameraScreen Compose state ONLY when discrete UI
+    // outputs (hdrReady, slow-shutter stop label, or quantized meter error) actually change,
+    // eliminating 30-60 Hz full-screen recompositions on every Camera2 CaptureResult.
     val singleFrameFallback = hdrSkipped || (cam.ready && !cam.raw)
     val slowThresholdNs = slowShutterThresholdNs(captureModeOf(settings), singleFrameFallback = singleFrameFallback)
-    val stillExposureNs = shutterNs ?: telemetry.exposureNs
     var slowZone by remember { mutableStateOf(false) }
-    LaunchedEffect(isVideo, cam.ready, stillExposureNs, slowThresholdNs) {
-        slowZone = !isVideo && cam.ready && inSlowShutterZone(slowZone, stillExposureNs, slowThresholdNs)
+    var slowShutterLabel by remember { mutableStateOf<String?>(null) }
+    var meterZone by remember { mutableStateOf(false) }
+    var meterError by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(
+        s.camera,
+        isVideo,
+        cam.ready,
+        cam.raw,
+        cam.minIso,
+        cam.maxIso,
+        cam.shortestRawFrameNs,
+        slowThresholdNs,
+        shutterNs,
+    ) {
+        s.camera.telemetry.collect { tel ->
+            val nextHdr = s.camera.hdrReady
+            if (hdrReady != nextHdr) hdrReady = nextHdr
+
+            val stillNs = shutterNs ?: tel.exposureNs
+            val nextSlow = !isVideo && cam.ready && inSlowShutterZone(slowZone, stillNs, slowThresholdNs)
+            if (slowZone != nextSlow) slowZone = nextSlow
+            val nextSlowLabel = if (nextSlow) formatShutter(stillNs) else null
+            if (slowShutterLabel != nextSlowLabel) slowShutterLabel = nextSlowLabel
+
+            val nextMeterErr = shutterNs?.let {
+                ShutterPriority.exposure(tel.exposureNs, tel.iso, heldFrameNs(it, cam), cam.minIso, cam.maxIso).errorEv
+            }
+            val nextMeterZone = cam.ready && nextMeterErr != null && ShutterPriority.inMeterZone(meterZone, nextMeterErr)
+            if (meterZone != nextMeterZone) meterZone = nextMeterZone
+            val quantizedMeter = if (nextMeterZone) {
+                (nextMeterErr * 10f).roundToInt() / 10f
+            } else {
+                null
+            }
+            if (meterError != quantizedMeter) meterError = quantizedMeter
+        }
     }
     var slowNotice by remember { mutableStateOf(false) }
     var slowNoticeShownAt by remember { mutableStateOf<Long?>(null) }
@@ -1132,18 +1179,6 @@ fun CameraScreen(
         }
         slowNotice = false
     }
-    val slowShutterLabel = if (slowZone) formatShutter(stillExposureNs) else null
-    // Shutter priority's meter (docs/plan-film-exposure.md, section 2): when the ISO range can't
-    // keep the meter's light at the held speed, a brief pill like the slow-shutter one, then the
-    // stops off the meter stay in the mode pill in amber. The film takes them (decision 2). A
-    // handheld long exposure's frames are shorter than the held speed, so its ISO is the frames'.
-    val meterErrorEv = shutterNs?.let {
-        ShutterPriority.exposure(telemetry.exposureNs, telemetry.iso, heldFrameNs(it, cam), cam.minIso, cam.maxIso).errorEv
-    }
-    var meterZone by remember { mutableStateOf(false) }
-    LaunchedEffect(cam.ready, meterErrorEv) {
-        meterZone = cam.ready && meterErrorEv != null && ShutterPriority.inMeterZone(meterZone, meterErrorEv)
-    }
     var meterNotice by remember { mutableStateOf(false) }
     var meterNoticeShownAt by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(meterZone) {
@@ -1155,8 +1190,7 @@ fun CameraScreen(
         }
         meterNotice = false
     }
-    val meterError = if (meterZone) meterErrorEv else null
-    val shutterMeterText = if (meterNotice && shutterNs != null && meterError != null) shutterMeterWarning(shutterNs, meterError) else null
+    val shutterMeterText = if (meterNotice && shutterNs != null && meterError != null) shutterMeterWarning(shutterNs, meterError!!) else null
     val alert = resolveCameraAlert(
         failedShotPresent = failedShot != null,
         countdownSeconds = countdownSeconds,
@@ -1219,16 +1253,28 @@ fun CameraScreen(
         else -> null
     }
 
+    val shutterVideoState = when (videoRecordingPhase) {
+        1, 2 -> VideoRecordingState.Starting
+        3 -> VideoRecordingState.Stopping
+        else -> VideoRecordingState.Idle
+    }
+
+    // Outer Box hosts the live GlassScope AND the fullscreen StyleSheet sibling so All Films
+    // cleanly covers all lifted CameraScreen glass HUD chrome.
     Box(
         Modifier
             .fillMaxSize()
-            .background(SilvrColors.photoMatte)
-            .onGloballyPositioned { rootCoords = it },
+            .background(SilvrColors.photoMatte),
     ) {
+        app.silvr.glass.GlassScope(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { rootCoords = it },
+            appearance = SilvrGlass.LiveAppearance,
+        ) {
+            Box(Modifier.fillMaxSize()) {
         // Edge to edge: the viewfinder is the largest frame of the chosen ratio in the space above
-        // the deck, from the top of the screen (the status bar and the controls float over it).
-        // In video mode, landscape-only aspects turn with the phone live before recording and lock
-        // to the orientation recording began with.
+        // the deck, from the top of the screen (the status bar and the glass HUD float over it).
         val effectiveVideoRotation = if (isVideoRecording || startingRecord) {
             recordedRotation ?: deviceRotation
         } else {
@@ -1293,7 +1339,7 @@ fun CameraScreen(
             rebinding = rebinding,
             busy = bursting || capturing,
             countingDown = countdownSeconds > 0 || intervalActive,
-            videoRecording = if (isVideo) videoRecording else VideoRecordingState.Idle,
+            videoRecording = if (isVideo) shutterVideoState else VideoRecordingState.Idle,
         )
         val controlsEnabled = !bursting && !capturing && countdownSeconds == 0 && !isVideoRecording && !startingRecord
         val suggestedStock = adviceStock?.takeIf { adviceText != null }
@@ -1305,37 +1351,171 @@ fun CameraScreen(
         }
         val nightStack = settings.captureStackMode == CaptureStackMode.NightStack
 
-        fun closeOverlays() {
-            controlsOpen = false
-            filmTrayOpen = false
-        }
+        val currentFront by rememberUpdatedState(front)
+        val currentCaptureKind by rememberUpdatedState(captureKind)
+        val currentOnFrontChange by rememberUpdatedState(onFrontChange)
+        val currentOnCaptureKind by rememberUpdatedState(onCaptureKind)
+        val currentOnEdit by rememberUpdatedState(onEdit)
+        val currentOnSettings by rememberUpdatedState(onSettings)
 
-        val loadFilm: (String) -> Unit = { id ->
-            if (!isVideoRecording && !startingRecord) {
-                cancelTimerSequence()
+        val closeOverlays = remember {
+            {
                 controlsOpen = false
-                if (id != stock.id) {
-                    selectFilm(id)
-                    styleFlash++
+                filmTrayOpen = false
+            }
+        }
+        val loadFilm: (String) -> Unit = remember {
+            { id ->
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    cancelTimerSequence()
+                    controlsOpen = false
+                    if (id != currentStock.id) {
+                        selectFilm(id)
+                        styleFlash++
+                    }
                 }
             }
         }
-        val openAllFilms: () -> Unit = {
-            if (!isVideoRecording && !startingRecord) {
-                cancelTimerSequence()
-                closeOverlays()
-                sheet = Sheet.Style
+        val openAllFilms: () -> Unit = remember {
+            {
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    cancelTimerSequence()
+                    closeOverlays()
+                    sheet = Sheet.Style
+                }
             }
         }
-        val switchCaptureKind: (CaptureKind) -> Unit = { next ->
-            if (next != captureKind && !bursting && !capturing && !isVideoRecording && !startingRecord) {
+        val switchCaptureKind: (CaptureKind) -> Unit = remember {
+            { next ->
+                if (next != currentCaptureKind && !bursting && !capturing &&
+                    s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord
+                ) {
+                    cancelTimerSequence()
+                    closeOverlays()
+                    zoomJob?.cancel()
+                    zoomStopTarget = null
+                    focusAt = null
+                    tapFocusAt = null
+                    currentOnCaptureKind(next)
+                }
+            }
+        }
+        val onShutterAction = remember { { triggerShutter() } }
+        val onFlipAction = remember {
+            {
                 cancelTimerSequence()
-                closeOverlays()
-                zoomJob?.cancel()
-                zoomStopTarget = null
                 focusAt = null
                 tapFocusAt = null
-                onCaptureKind(next)
+                closeOverlays()
+                currentOnFrontChange(!currentFront)
+            }
+        }
+        val onLastShotAction = remember {
+            {
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    cancelTimerSequence()
+                    closeOverlays()
+                    scope.launch {
+                        val latest = withContext(Dispatchers.IO) { latestRollShot(s.roll) }
+                        when {
+                            latest != null -> currentOnEdit(latest)
+                            lastMedia != null -> openInPhotos(
+                                context,
+                                lastMedia!!.uri,
+                                mimeType = if (lastMedia!!.isVideo) "video/mp4" else "image/jpeg",
+                            )
+                            else -> emptyRollNotice = true
+                        }
+                    }
+                }
+            }
+        }
+        val onToggleFilmTrayAction = remember {
+            {
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    controlsOpen = false
+                    filmTrayOpen = !filmTrayOpen
+                }
+            }
+        }
+        val onFlashAction = remember { { update { it.copy(flash = nextFlashMode(it.flash)) } } }
+        val onModeAction = remember {
+            {
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    filmTrayOpen = false
+                    controlsOpen = true
+                }
+            }
+        }
+        val onSettingsAction = remember {
+            {
+                if (s.camera.videoRecording.value is VideoRecordingState.Idle && !startingRecord) {
+                    cancelTimerSequence()
+                    closeOverlays()
+                    currentOnSettings()
+                }
+            }
+        }
+        val onZoomStopAction: (Float) -> Unit = remember {
+            { target ->
+                if (!currentIsVideo) {
+                    val ui = currentCam
+                    animateZoom(target.coerceIn(ui.minZoom, ui.maxZoom))
+                }
+            }
+        }
+        val onCompareAction: (Boolean) -> Unit = remember {
+            { on ->
+                showGestureHint = false
+                compare = on
+            }
+        }
+        val onTapFocusAction: (Offset, Float, Float) -> Unit = remember {
+            { p, nx, ny ->
+                showGestureHint = false
+                filmTrayOpen = false
+                focusAt = p
+                tapFocusAt = p
+                focusKey++
+                val focusAspect = if (currentIsVideo) {
+                    val rot = if (s.camera.videoRecording.value !is VideoRecordingState.Idle || startingRecord) {
+                        recordedRotation ?: s.deviceRotation.value
+                    } else {
+                        s.deviceRotation.value
+                    }
+                    videoViewfinderAspect(current.videoAspect, rot)
+                } else {
+                    current.aspect.portrait
+                }
+                s.camera.focus(nx, ny, focusAspect)
+            }
+        }
+        val onPinchZoomAction: (Float) -> Unit = remember {
+            { factor ->
+                if (!currentIsVideo) {
+                    showGestureHint = false
+                    zoomJob?.cancel()
+                    zoomStopTarget = null
+                    val nextZoom = (currentCam.zoom * factor).coerceIn(currentCam.minZoom, currentCam.maxZoom)
+                    s.camera.setZoom(nextZoom)
+                    gestureFeedback = "${formatZoom(nextZoom)}×"
+                    gestureFeedbackKey++
+                }
+            }
+        }
+        val onStepEvAction: (Int) -> Unit = remember {
+            { dir ->
+                showGestureHint = false
+                filmTrayOpen = false
+                val nextEv = stepEv(dir)
+                gestureFeedback = "EV ${formatEv(nextEv)}"
+                gestureFeedbackKey++
+            }
+        }
+        val onToggleCompareAction = remember {
+            {
+                showGestureHint = false
+                compare = !compare
             }
         }
 
@@ -1362,39 +1542,13 @@ fun CameraScreen(
                 developing = pending,
                 developingProgress = developingProgress,
                 controlsEnabled = controlsEnabled,
-                onShutter = { triggerShutter() },
-                onFlip = {
-                    cancelTimerSequence()
-                    focusAt = null
-                    tapFocusAt = null
-                    closeOverlays()
-                    onFrontChange(!front)
-                },
-                onLastShot = {
-                    if (isVideoRecording || startingRecord) return@CameraDeck
-                    cancelTimerSequence()
-                    closeOverlays()
-                    scope.launch {
-                        val latest = withContext(Dispatchers.IO) { latestRollShot(s.roll) }
-                        when {
-                            latest != null -> onEdit(latest)
-                            lastMedia != null -> openInPhotos(
-                                context,
-                                lastMedia!!.uri,
-                                mimeType = if (lastMedia!!.isVideo) "video/mp4" else "image/jpeg",
-                            )
-                            else -> emptyRollNotice = true
-                        }
-                    }
-                },
+                onShutter = onShutterAction,
+                onFlip = onFlipAction,
+                onLastShot = onLastShotAction,
                 onThumbPositioned = onThumbPositioned,
                 filmTrayOpen = filmTrayOpen && !isVideoRecording,
-                onToggleFilmTray = {
-                    if (!isVideoRecording && !startingRecord) {
-                        controlsOpen = false
-                        filmTrayOpen = !filmTrayOpen
-                    }
-                },
+                onToggleFilmTray = onToggleFilmTrayAction,
+                onAllFilms = openAllFilms,
                 captureKind = captureKind,
                 onCaptureKind = switchCaptureKind,
                 recording = isVideo && isVideoRecording,
@@ -1410,10 +1564,7 @@ fun CameraScreen(
         }
 
         if (frame != null) {
-            // The viewfinder's own overlays start below the controls floating over its top edge.
             val topClearance = with(density) { (topControlsBottomPx - frame.top).coerceAtLeast(0f).toDp() } + Space.x2
-            // The open film tray covers the frame's bottom edge: the viewfinder's bottom pills sit
-            // above it and the zoom stops hide until it closes.
             val trayCoverPx = windowArea?.let { area -> (filmTrayHeightPx - (area.bottom - frame.bottom)).coerceAtLeast(0f) } ?: 0f
             val bottomClearance by animateDpAsState(
                 targetValue = if (filmTrayOpen && !isVideoRecording) with(density) { trayCoverPx.toDp() } else Space.Zero,
@@ -1437,47 +1588,12 @@ fun CameraScreen(
                 adviceText = visibleAdvice,
                 onOpenFilm = openAllFilms,
                 onDismissAdvice = { dismissedAdviceKey = currentAdviceKey },
-                onZoom = { target -> if (!currentIsVideo) animateZoom(target.coerceIn(cam.minZoom, cam.maxZoom)) },
+                onZoom = onZoomStopAction,
                 blinkAlpha = { blink.value },
-                onCompareChange = {
-                    showGestureHint = false
-                    compare = it
-                },
-                onTapFocus = { p, nx, ny ->
-                    showGestureHint = false
-                    filmTrayOpen = false
-                    focusAt = p
-                    tapFocusAt = p
-                    focusKey++
-                    val focusAspect = if (currentIsVideo) {
-                        val rot = if (currentVideoRecording !is VideoRecordingState.Idle || startingRecord) {
-                            recordedRotation ?: s.deviceRotation.value
-                        } else {
-                            s.deviceRotation.value
-                        }
-                        videoViewfinderAspect(current.videoAspect, rot)
-                    } else {
-                        current.aspect.portrait
-                    }
-                    s.camera.focus(nx, ny, focusAspect)
-                },
-                onPinchZoom = { factor ->
-                    if (currentIsVideo) return@CameraViewfinder
-                    showGestureHint = false
-                    zoomJob?.cancel()
-                    zoomStopTarget = null
-                    val nextZoom = (currentCam.zoom * factor).coerceIn(currentCam.minZoom, currentCam.maxZoom)
-                    s.camera.setZoom(nextZoom)
-                    gestureFeedback = "${formatZoom(nextZoom)}×"
-                    gestureFeedbackKey++
-                },
-                onStepEv = { dir ->
-                    showGestureHint = false
-                    filmTrayOpen = false
-                    val nextEv = stepEv(dir)
-                    gestureFeedback = "EV ${formatEv(nextEv)}"
-                    gestureFeedbackKey++
-                },
+                onCompareChange = onCompareAction,
+                onTapFocus = onTapFocusAction,
+                onPinchZoom = onPinchZoomAction,
+                onStepEv = onStepEvAction,
                 onFocusCenter = {
                     showGestureHint = false
                     val p = Offset(frame.width / 2f, frame.height / 2f)
@@ -1485,7 +1601,7 @@ fun CameraScreen(
                     tapFocusAt = p
                     focusKey++
                     val focusAspect = if (currentIsVideo) {
-                        val rot = if (currentVideoRecording !is VideoRecordingState.Idle || startingRecord) {
+                        val rot = if (s.camera.videoRecording.value !is VideoRecordingState.Idle || startingRecord) {
                             recordedRotation ?: s.deviceRotation.value
                         } else {
                             s.deviceRotation.value
@@ -1498,10 +1614,7 @@ fun CameraScreen(
                     gestureFeedback = "AF"
                     gestureFeedbackKey++
                 },
-                onToggleCompare = {
-                    showGestureHint = false
-                    compare = !compare
-                },
+                onToggleCompare = onToggleCompareAction,
                 topClearance = topClearance,
                 bottomClearance = bottomClearance,
                 showZoom = !isVideo && !filmTrayOpen,
@@ -1538,27 +1651,14 @@ fun CameraScreen(
             hdrSkipped = hdrSkipped,
             bursting = bursting,
             nightStack = nightStack,
-            onFlash = {
-                update { it.copy(flash = nextFlashMode(it.flash)) }
-            },
-            onMode = {
-                if (!isVideoRecording && !startingRecord) {
-                    filmTrayOpen = false
-                    controlsOpen = true
-                }
-            },
-            onSettings = {
-                if (!isVideoRecording && !startingRecord) {
-                    cancelTimerSequence()
-                    closeOverlays()
-                    onSettings()
-                }
-            },
+            onFlash = onFlashAction,
+            onMode = onModeAction,
+            onSettings = onSettingsAction,
             slowShutter = slowShutterLabel,
             shutterNs = shutterNs,
             meterError = meterError,
             captureKind = captureKind,
-            videoRecording = videoRecording,
+            videoRecordingFlow = s.camera.videoRecording,
             videoRemainingSeconds = videoRemainingSeconds,
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -1608,84 +1708,64 @@ fun CameraScreen(
                 }
             }
         }
+        }
+        }
 
         if (controlsOpen && !isVideoRecording) {
-            if (isVideo) {
-                VideoControlsSheet(
-                    settings = settings,
-                    cam = cam,
-                    exposureNs = telemetry.exposureNs,
-                    filmIso = stock.iso,
-                    remainingSeconds = videoRemainingSeconds,
-                    hasAudioPermission = hasAudioPermission,
-                    audioDenied = audioDenied,
-                    audioBlocked = audioBlocked,
-                    onDismiss = { controlsOpen = false },
-                    onEv = { targetEv ->
-                        val clamped = targetEv.coerceIn(currentCam.evMin, currentCam.evMax)
-                        if (abs(clamped - currentCam.ev) > 0.005f) {
-                            s.camera.setExposure(clamped)
-                            exposureKey++
-                        }
-                    },
-                    onResetEv = {
-                        s.camera.setExposure(0f)
-                        if (current.lockBalancesAcrossStocks) update { it.copy(exposureEv = 0f) }
-                    },
-                    onVideoFps = { fps -> update { it.copy(videoFps = fps) } },
-                    onVideoAspect = { aspect -> update { it.copy(videoAspect = aspect) } },
-                    onVideoGate = { gate -> update { it.copy(videoGate = gate) } },
-                    onVideoWb = { kelvin -> update { it.copy(videoWbKelvin = kelvin) } },
-                    onVideoSound = { wantSound ->
-                        if (!wantSound) {
-                            update { it.copy(videoSound = false) }
-                        } else if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                            hasAudioPermission = true
-                            audioDenied = false
-                            audioBlocked = false
-                            update { it.copy(videoSound = true) }
-                        } else {
-                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
-                    onMeter = { meter -> update { it.copy(lumaMeter = meter) } },
-                    onGrid = { grid -> update { it.copy(grid = grid) } },
-                )
-            } else {
-                CameraControlsSheet(
-                    settings = settings,
-                    cam = cam,
-                    hdrSkipped = hdrSkipped,
-                    // The still's speed and the film's: the sensor's gain is in the shot's Details.
-                    exposureNs = shutterNs ?: telemetry.exposureNs,
-                    filmIso = stock.iso,
-                    onDismiss = { controlsOpen = false },
-                    onMode = { mode -> update { it.withCaptureMode(mode) } },
-                    onShutter = { speed -> update { it.copy(shutterSpeed = speed) } },
-                    onTimer = { timer ->
-                        cancelTimerSequence()
-                        update { it.copy(timerMode = timer) }
-                    },
-                    onIntervalSeconds = { sec -> update { it.copy(intervalSeconds = sec) } },
-                    onIntervalShots = { shots -> update { it.copy(intervalShots = shots) } },
-                    onWb = { kelvin -> update { it.copy(wbKelvin = kelvin) } },
-                    onMeter = { meter -> update { it.copy(lumaMeter = meter) } },
-                    onFilmFormat = { fmt -> update { it.copy(filmFormat = fmt) } },
-                    onAspect = { aspect -> update { it.copy(aspect = aspect) } },
-                    onGrid = { grid -> update { it.copy(grid = grid) } },
-                    onEv = { targetEv ->
-                        val clamped = targetEv.coerceIn(currentCam.evMin, currentCam.evMax)
-                        if (abs(clamped - currentCam.ev) > 0.005f) {
-                            s.camera.setExposure(clamped)
-                            exposureKey++
-                        }
-                    },
-                    onResetEv = {
-                        s.camera.setExposure(0f)
-                        if (current.lockBalancesAcrossStocks) update { it.copy(exposureEv = 0f) }
-                    },
-                )
-            }
+            CameraControlsSheetHost(
+                isVideo = isVideo,
+                telemetryFlow = s.camera.telemetry,
+                settings = settings,
+                cam = cam,
+                hdrSkipped = hdrSkipped,
+                shutterNs = shutterNs,
+                filmIso = stock.iso,
+                remainingSeconds = videoRemainingSeconds,
+                hasAudioPermission = hasAudioPermission,
+                audioDenied = audioDenied,
+                audioBlocked = audioBlocked,
+                onDismiss = { controlsOpen = false },
+                onEv = { targetEv ->
+                    val clamped = targetEv.coerceIn(currentCam.evMin, currentCam.evMax)
+                    if (abs(clamped - currentCam.ev) > 0.005f) {
+                        s.camera.setExposure(clamped)
+                        exposureKey++
+                    }
+                },
+                onResetEv = {
+                    s.camera.setExposure(0f)
+                    if (current.lockBalancesAcrossStocks) update { it.copy(exposureEv = 0f) }
+                },
+                onVideoFps = { fps -> update { it.copy(videoFps = fps) } },
+                onVideoAspect = { aspect -> update { it.copy(videoAspect = aspect) } },
+                onVideoGate = { gate -> update { it.copy(videoGate = gate) } },
+                onVideoWb = { kelvin -> update { it.copy(videoWbKelvin = kelvin) } },
+                onVideoSound = { wantSound ->
+                    if (!wantSound) {
+                        update { it.copy(videoSound = false) }
+                    } else if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                        hasAudioPermission = true
+                        audioDenied = false
+                        audioBlocked = false
+                        update { it.copy(videoSound = true) }
+                    } else {
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onMode = { mode -> update { it.withCaptureMode(mode) } },
+                onShutter = { speed -> update { it.copy(shutterSpeed = speed) } },
+                onTimer = { timer ->
+                    cancelTimerSequence()
+                    update { it.copy(timerMode = timer) }
+                },
+                onIntervalSeconds = { sec -> update { it.copy(intervalSeconds = sec) } },
+                onIntervalShots = { shots -> update { it.copy(intervalShots = shots) } },
+                onWb = { kelvin -> update { it.copy(wbKelvin = kelvin) } },
+                onMeter = { meter -> update { it.copy(lumaMeter = meter) } },
+                onFilmFormat = { fmt -> update { it.copy(filmFormat = fmt) } },
+                onAspect = { aspect -> update { it.copy(aspect = aspect) } },
+                onGrid = { grid -> update { it.copy(grid = grid) } },
+            )
         }
 
         val styleSlideSpec = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.defaultSpatialSpec()
@@ -1724,5 +1804,88 @@ fun CameraScreen(
                 videoMode = isVideo,
             )
         }
+    }
+}
+
+/**
+ * Dedicated non-inline composable host for [CameraControlsSheet] and [VideoControlsSheet]:
+ * isolates 30-60 Hz [telemetryFlow] updates to the sheet so [CameraScreen], [AndroidView], and
+ * the live camera HUD never recompose while controls are open.
+ */
+@Composable
+private fun CameraControlsSheetHost(
+    isVideo: Boolean,
+    telemetryFlow: kotlinx.coroutines.flow.StateFlow<app.silvr.camera.CameraTelemetry>,
+    settings: SilvrSettings,
+    cam: app.silvr.camera.CameraUi,
+    hdrSkipped: Boolean,
+    shutterNs: Long?,
+    filmIso: Int,
+    remainingSeconds: Long?,
+    hasAudioPermission: Boolean,
+    audioDenied: Boolean,
+    audioBlocked: Boolean,
+    onDismiss: () -> Unit,
+    onEv: (Float) -> Unit,
+    onResetEv: () -> Unit,
+    onVideoFps: (app.silvr.film.VideoFps) -> Unit,
+    onVideoAspect: (app.silvr.film.VideoAspect) -> Unit,
+    onVideoGate: (app.silvr.film.VideoGate) -> Unit,
+    onVideoWb: (Int?) -> Unit,
+    onVideoSound: (Boolean) -> Unit,
+    onMode: (CaptureMode) -> Unit,
+    onShutter: (app.silvr.camera.ShutterSpeed) -> Unit,
+    onTimer: (TimerMode) -> Unit,
+    onIntervalSeconds: (Int) -> Unit,
+    onIntervalShots: (Int) -> Unit,
+    onWb: (Int?) -> Unit,
+    onMeter: (app.silvr.gl.LumaMeterMode) -> Unit,
+    onFilmFormat: (app.silvr.film.FilmFormat) -> Unit,
+    onAspect: (app.silvr.settings.Aspect) -> Unit,
+    onGrid: (Boolean) -> Unit,
+) {
+    val sheetTelemetry by telemetryFlow.collectAsState()
+    if (isVideo) {
+        VideoControlsSheet(
+            settings = settings,
+            cam = cam,
+            exposureNs = sheetTelemetry.exposureNs,
+            filmIso = filmIso,
+            remainingSeconds = remainingSeconds,
+            hasAudioPermission = hasAudioPermission,
+            audioDenied = audioDenied,
+            audioBlocked = audioBlocked,
+            onDismiss = onDismiss,
+            onEv = onEv,
+            onResetEv = onResetEv,
+            onVideoFps = onVideoFps,
+            onVideoAspect = onVideoAspect,
+            onVideoGate = onVideoGate,
+            onVideoWb = onVideoWb,
+            onVideoSound = onVideoSound,
+            onMeter = onMeter,
+            onGrid = onGrid,
+        )
+    } else {
+        CameraControlsSheet(
+            settings = settings,
+            cam = cam,
+            hdrSkipped = hdrSkipped,
+            exposureNs = shutterNs ?: sheetTelemetry.exposureNs,
+            filmIso = filmIso,
+            onDismiss = onDismiss,
+            onMode = onMode,
+            onShutter = onShutter,
+            onTimer = onTimer,
+            onIntervalSeconds = onIntervalSeconds,
+            onIntervalShots = onIntervalShots,
+            onWb = onWb,
+            onMeter = onMeter,
+            onFilmFormat = onFilmFormat,
+            onAspect = onAspect,
+            onGrid = onGrid,
+            onEv = onEv,
+            onResetEv = onResetEv,
+        )
     }
 }

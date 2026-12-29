@@ -5,7 +5,6 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
@@ -15,6 +14,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,8 +46,6 @@ import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FloatingToolbarDefaults
-import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -63,8 +61,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.rememberBottomSheetState
@@ -95,10 +91,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
+import app.silvr.glass.GlassButtonSize
+import app.silvr.glass.GlassIconButton
+import app.silvr.glass.GlassIconButtonWidth
+import app.silvr.glass.glassShrink
 import app.silvr.ui.LocalHaptics
 import app.silvr.ui.Silvr
 import app.silvr.ui.SilvrColors
+import app.silvr.ui.SilvrGlass
 import app.silvr.ui.SilvrShape
 import app.silvr.ui.SilvrSize
 import app.silvr.ui.Space
@@ -110,9 +110,9 @@ import kotlinx.coroutines.launch
 // ---- Sheets and dialogs ---------------------------------------------------------------------------
 
 /**
- * Silvr's bottom sheet: a Material 3 modal sheet, fully expanded,
- * 28 dp top corners on `surfaceLow`, a title row with an optional [headerAction]. Set
- * [dismissEnabled] to false while an export or destructive operation is running.
+ * Silvr's bottom sheet: a Material 3 modal sheet, fully expanded, 28 dp top corners with a subtle
+ * dark-room specular top hairline rim on `surfaceContainerLow`, a title row with optional [note]
+ * and [headerAction]. Set [dismissEnabled] to false while an export or destructive operation runs.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -135,19 +135,21 @@ fun SilvrSheet(
         confirmValueChange = confirmValueChange,
         enabledValues = enabledValues,
     )
+    val scheme = MaterialTheme.colorScheme
     ModalBottomSheet(
         onDismissRequest = { if (dismissEnabled) onDismiss() },
         modifier = modifier,
         sheetState = state,
         shape = SilvrShape.SheetTop,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        containerColor = scheme.surfaceContainerLow,
+        contentColor = scheme.onSurface,
         scrimColor = SilvrColors.scrim,
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = dismissEnabled),
     ) {
         Column(
             Modifier
                 .fillMaxWidth()
+                .border(Space.Hairline, scheme.onSurface.copy(alpha = SilvrGlass.SpecularRimAlpha), SilvrShape.SheetTop)
                 .padding(horizontal = Space.x4)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(Space.x4),
@@ -161,10 +163,82 @@ fun SilvrSheet(
                         .semantics { heading() },
                 )
                 if (note != null) {
-                    Text(note, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(note, style = Silvr.tabular.note, color = scheme.onSurfaceVariant)
                 }
                 headerAction?.invoke()
             }
+            content()
+        }
+    }
+}
+
+/**
+ * Floating optical-glass icon button for Viewer, Roll Grid, Editor, and Film Picker top bars:
+ * 40 dp liquid glass inside a 48 dp accessible touch target. Set [neutralMatte] over photographs
+ * to keep glass strictly achromatic (`#181818`).
+ */
+@Composable
+fun GlassTopIconButton(
+    symbol: Symbol,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    neutralMatte: Boolean = false,
+    wide: Boolean = false,
+) {
+    val haptics = LocalHaptics.current
+    val scheme = MaterialTheme.colorScheme
+    GlassIconButton(
+        onClick = {
+            haptics?.tick()
+            onClick()
+        },
+        modifier = modifier.semantics { contentDescription = description },
+        enabled = enabled,
+        size = GlassButtonSize.Small,
+        width = if (wide) GlassIconButtonWidth.Wide else GlassIconButtonWidth.Default,
+        containerColor = if (neutralMatte) SilvrColors.photoMatteGlass else scheme.surfaceContainerHigh,
+        contentColor = if (neutralMatte) SilvrColors.onPhotoMatte else scheme.onSurface,
+        tintAlpha = SilvrGlass.TintAlphaPhoto,
+        appearance = SilvrGlass.StillAppearance,
+        minTouchTarget = SilvrSize.TouchTarget,
+    ) {
+        Icon(painterResource(symbol.res), contentDescription = null, modifier = Modifier.size(SilvrSize.IconSmall))
+    }
+}
+
+/**
+ * Overlay-safe show/hide transition for elements inside a [app.silvr.glass.GlassScope]: drives
+ * [app.silvr.glass.glassShrink] so the refracted glass surface and its content shrink and fade
+ * together cleanly, removing the child from composition once hidden (`progress <= 0.005f`).
+ */
+@Composable
+fun GlassReveal(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    aboutEachCenter: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val reducedMotion = rememberReducedMotion()
+    // Expressive spatial spring for enter, critically damped effects spring for exit so hiding
+    // runs strictly monotonically 1f -> 0f without undershooting and remounting content().
+    val spec = when {
+        reducedMotion -> snap<Float>()
+        visible -> MaterialTheme.motionScheme.fastSpatialSpec()
+        else -> MaterialTheme.motionScheme.fastEffectsSpec()
+    }
+    val rawProgress by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = spec,
+        label = "glassReveal",
+    )
+    val progress = rawProgress.coerceIn(0f, 1f)
+    if (visible || progress > 0.005f) {
+        Box(
+            modifier = modifier.glassShrink(aboutEachCenter = aboutEachCenter) { progress },
+            contentAlignment = Alignment.Center,
+        ) {
             content()
         }
     }
@@ -620,126 +694,129 @@ internal fun silvrToolbarExit(reducedMotion: Boolean): ExitTransition {
 }
 
 /**
- * The M3 Expressive floating toolbar (viewer actions, roll selection actions, the editor's tabs),
- * with optional [primary] attached as its FAB (Edit, Save, Retry; null omits the FAB, e.g. for
- * developed clips or selection mode). No shadow: the Flat rule.
+ * MaterialGlass floating toolbar (viewer actions, roll selection actions, and editor tabs) with an
+ * optional [primary] FAB that smoothly beads out of and tucks back into the glass pill via a shared
+ * travel-merge `GlassGroup`.
+ *
+ * When items carry a [ToolbarItem.selected] tab state (Darkroom Editor), each item uses
+ * [app.silvr.glass.GlassToolbarItem] with a sliding stretch-and-catch-up selection pill and
+ * continuous finger-sweep switching. On photo screens, set [neutralMatte] to keep the resting glass
+ * strictly achromatic (`#181818`).
  */
 @Composable
 fun SilvrFloatingToolbar(
     items: List<ToolbarItem>,
     modifier: Modifier = Modifier,
     primary: ToolbarItem? = null,
+    neutralMatte: Boolean = false,
 ) {
     val haptics = LocalHaptics.current
     val reducedMotion = rememberReducedMotion()
     val scheme = MaterialTheme.colorScheme
     val colorSpec = if (reducedMotion) snap<Color>() else MaterialTheme.motionScheme.fastEffectsSpec()
-    val sizeSpec = if (reducedMotion) snap<IntSize>() else MaterialTheme.motionScheme.fastSpatialSpec()
-    val colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors(
-        toolbarContainerColor = scheme.surfaceContainerHigh,
-        toolbarContentColor = scheme.onSurface,
-        fabContainerColor = scheme.primary,
-        fabContentColor = scheme.onPrimary,
+    val hasSelectableTabs = items.any { it.selected }
+
+    val toolbarBg = if (neutralMatte) SilvrColors.photoMatteGlass else scheme.surfaceContainerHigh
+    val toolbarFg = if (neutralMatte) SilvrColors.onPhotoMatte else scheme.onSurface
+
+    val lastPrimary = remember { arrayOfNulls<ToolbarItem>(1) }
+    if (primary != null) lastPrimary[0] = primary
+    val shownPrimary = primary ?: lastPrimary[0]
+
+    val fabBg by animateColorAsState(
+        targetValue = when {
+            shownPrimary == null -> scheme.primary
+            !shownPrimary.enabled -> scheme.surfaceContainerHighest
+            shownPrimary.destructive -> SilvrColors.errorContainer
+            shownPrimary.emphasized -> scheme.primary
+            else -> scheme.secondaryContainer
+        },
+        animationSpec = colorSpec,
+        label = "toolbarFabBg",
     )
-    val toolbarContent: @Composable RowScope.() -> Unit = {
+    val fabFg by animateColorAsState(
+        targetValue = when {
+            shownPrimary == null -> scheme.onPrimary
+            !shownPrimary.enabled -> scheme.onSurfaceVariant.copy(alpha = DISABLED_TOOLBAR_ALPHA)
+            shownPrimary.destructive -> SilvrColors.onErrorContainer
+            shownPrimary.emphasized -> scheme.onPrimary
+            else -> scheme.onSecondaryContainer
+        },
+        animationSpec = colorSpec,
+        label = "toolbarFabFg",
+    )
+
+    val colors = app.silvr.glass.GlassFloatingToolbarDefaults.colors(
+        toolbarContainerColor = toolbarBg,
+        toolbarContentColor = toolbarFg,
+        fabContainerColor = fabBg,
+        fabContentColor = fabFg,
+    )
+
+    app.silvr.glass.GlassHorizontalFloatingToolbar(
+        showFab = primary != null,
+        onFabClick = {
+            if (primary != null && primary.enabled) {
+                haptics?.click()
+                primary.onClick()
+            }
+        },
+        modifier = modifier,
+        colors = colors,
+        fabSize = app.silvr.glass.GlassFabSize.Baseline,
+        fabEnabled = primary?.enabled == true,
+        fabDescription = primary?.label,
+        appearance = app.silvr.ui.SilvrGlass.ToolbarAppearance,
+        tintAlpha = app.silvr.ui.SilvrGlass.TintAlphaPhoto,
+        fabIcon = {
+            val iconRes = shownPrimary?.symbol?.res ?: Symbol.Check.res
+            Icon(painterResource(iconRes), contentDescription = null)
+        },
+    ) {
         items.forEach { item ->
-            if (item.selected) {
-                ToggleButton(
-                    checked = true,
-                    onCheckedChange = { item.onClick() },
+            if (hasSelectableTabs) {
+                app.silvr.glass.GlassToolbarItem(
+                    selected = item.selected,
+                    onClick = { item.onClick() },
                     enabled = item.enabled,
-                    colors = ToggleButtonDefaults.colors(
-                        checkedContainerColor = scheme.primary,
-                        checkedContentColor = scheme.onPrimary,
-                    ),
+                    selectedContainerColor = scheme.primary,
+                    selectedContentColor = scheme.onPrimary,
+                    contentColor = toolbarFg,
+                    modifier = Modifier.semantics { contentDescription = item.label },
                 ) {
-                    Icon(painterResource(item.symbol.filled), contentDescription = null, modifier = Modifier.size(SilvrSize.IconSmall))
-                    Text(item.label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = Space.x2))
+                    Icon(
+                        painterResource(if (item.selected) item.symbol.filled else item.symbol.res),
+                        contentDescription = null,
+                        modifier = Modifier.size(SilvrSize.Icon),
+                    )
                 }
             } else {
                 val contentColor by animateColorAsState(
                     targetValue = when {
                         item.destructive -> SilvrColors.error
                         item.active -> scheme.primary
-                        else -> scheme.onSurface
+                        else -> toolbarFg
                     },
                     animationSpec = colorSpec,
                     label = "toolbarIconColor",
                 )
-                IconButton(
+                app.silvr.glass.GlassToolbarAction(
                     onClick = {
                         haptics?.tick()
                         item.onClick()
                     },
                     enabled = item.enabled,
+                    contentColor = contentColor,
                     modifier = Modifier.semantics { contentDescription = item.label },
-                    shapes = IconButtonDefaults.shapes(
-                        shape = SilvrShape.Full,
-                        pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                    ),
-                    colors = IconButtonDefaults.iconButtonColors(
-                        contentColor = contentColor,
-                        disabledContentColor = scheme.onSurfaceVariant.copy(alpha = DISABLED_TOOLBAR_ALPHA),
-                    ),
                 ) {
-                    Icon(painterResource(if (item.active) item.symbol.filled else item.symbol.res), contentDescription = null)
+                    Icon(
+                        painterResource(if (item.active) item.symbol.filled else item.symbol.res),
+                        contentDescription = null,
+                        modifier = Modifier.size(SilvrSize.Icon),
+                    )
                 }
             }
         }
-    }
-    if (primary == null) {
-        HorizontalFloatingToolbar(
-            expanded = true,
-            modifier = modifier.animateContentSize(animationSpec = sizeSpec),
-            colors = colors,
-            expandedShadowElevation = Space.Zero,
-            collapsedShadowElevation = Space.Zero,
-            content = toolbarContent,
-        )
-    } else {
-        val fabBg by animateColorAsState(
-            targetValue = when {
-                !primary.enabled -> scheme.surfaceContainerHighest
-                primary.destructive -> SilvrColors.errorContainer
-                primary.emphasized -> scheme.primary
-                else -> scheme.secondaryContainer
-            },
-            animationSpec = colorSpec,
-            label = "toolbarFabBg",
-        )
-        val fabFg by animateColorAsState(
-            targetValue = when {
-                !primary.enabled -> scheme.onSurfaceVariant.copy(alpha = DISABLED_TOOLBAR_ALPHA)
-                primary.destructive -> SilvrColors.onErrorContainer
-                primary.emphasized -> scheme.onPrimary
-                else -> scheme.onSecondaryContainer
-            },
-            animationSpec = colorSpec,
-            label = "toolbarFabFg",
-        )
-        HorizontalFloatingToolbar(
-            expanded = true,
-            floatingActionButton = {
-                FloatingToolbarDefaults.VibrantFloatingActionButton(
-                    onClick = {
-                        if (primary.enabled) {
-                            haptics?.click()
-                            primary.onClick()
-                        }
-                    },
-                    modifier = Modifier.semantics { contentDescription = primary.label },
-                    containerColor = fabBg,
-                    contentColor = fabFg,
-                ) {
-                    Icon(painterResource(primary.symbol.res), contentDescription = null)
-                }
-            },
-            modifier = modifier.animateContentSize(animationSpec = sizeSpec),
-            colors = colors,
-            expandedShadowElevation = Space.Zero,
-            collapsedShadowElevation = Space.Zero,
-            content = toolbarContent,
-        )
     }
 }
 
@@ -756,8 +833,8 @@ fun StatusDot(live: Boolean, modifier: Modifier = Modifier) {
 // ---- Develop indicators and histogram -------------------------------------------------------------
 
 /**
- * A shot or clip developing, over its frame: the M3E loading indicator in the live colour,
- * contained, with an optional live status pill beneath (e.g. `"Developing clip · 37%"`).
+ * A shot or clip developing, over its frame: the M3E loading indicator in the live colour inside
+ * an optical-glass circular badge, with an optional live status pill beneath.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -768,7 +845,7 @@ fun DevelopIndicator(
     if (label == null) {
         Box(modifier.semantics { contentDescription = "Developing" }) {
             ContainedLoadingIndicator(
-                containerColor = Silvr.overlay,
+                containerColor = SilvrColors.photoMatteGlass.copy(alpha = app.silvr.ui.SilvrGlass.TintAlphaPanel),
                 indicatorColor = SilvrColors.live,
             )
         }
@@ -779,7 +856,7 @@ fun DevelopIndicator(
             verticalArrangement = Arrangement.spacedBy(Space.x3),
         ) {
             ContainedLoadingIndicator(
-                containerColor = Silvr.overlay,
+                containerColor = SilvrColors.photoMatteGlass.copy(alpha = app.silvr.ui.SilvrGlass.TintAlphaPanel),
                 indicatorColor = SilvrColors.live,
             )
             StatusPill(text = label, tone = StatusTone.Caution)

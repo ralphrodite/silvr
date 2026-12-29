@@ -82,6 +82,14 @@ in `third_party/negs/vendor/rawler`.
   `tools/assets/icons/material_symbols.py`. Licensed under the **Apache License 2.0**
   (`app/src/main/assets/MATERIAL_SYMBOLS_LICENSE.txt`).
 
+## MaterialGlass (`MIT`)
+
+- **MaterialGlass** (`app/src/main/java/app/silvr/glass/`): optical AGSL liquid-glass shader,
+  backdrop renderer, and Material 3 Expressive glass components adapted from
+  [Rahkeen/MaterialGlass](https://github.com/Rahkeen/MaterialGlass) by Rikin Marfatia,
+  Copyright © 2026 Rikin Marfatia. Licensed under the **MIT License**
+  (`app/src/main/java/app/silvr/glass/LICENSE-MaterialGlass-MIT.txt`).
+
 ## Android, Kotlin, and Rust dependencies
 
 - **AndroidX, Jetpack Compose, Material 3, Media3 (ExoPlayer), Kotlin & Kotlinx Coroutines**:

@@ -69,6 +69,7 @@ import app.silvr.capture.ClipDevelopQueue
 import app.silvr.capture.ClipMeta
 import app.silvr.capture.Shot
 import app.silvr.capture.ShotInfo
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.expressive.DevelopIndicator
 import app.silvr.ui.expressive.SilvrSlider
 import app.silvr.ui.expressive.StatusPill
@@ -471,10 +472,52 @@ private fun ActiveClipPlayer(
 }
 
 /**
- * Playback scrubber, play/pause, tabular timecode, and mute toggle floating above the Viewer's
- * toolbar. Consumes move events on the main pass after child controls so dragging the scrubber
- * never pages the [androidx.compose.foundation.pager.HorizontalPager] or swipes the Viewer away,
- * without cancelling child taps on Play/Pause, Mute, or tap-to-seek.
+ * Scoped wrapper that reads [playback]'s 10 Hz [ClipPlaybackController.positionMs] & scrub states
+ * ONLY inside this composable, preventing `ViewerContent` and `HorizontalPager` from recomposing
+ * during video playback.
+ */
+@Composable
+internal fun BoundClipTransportBar(
+    playback: ClipPlaybackController,
+    shotId: String,
+    fallbackDurationMs: Long,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (playback.playbackError) return
+    val bound = playback.boundShotId == shotId
+    val clipDuration = if (bound && playback.durationMs > 0L) playback.durationMs else fallbackDurationMs
+    ClipTransportBar(
+        isPlaying = bound && playback.isPlaying,
+        positionMs = if (bound) playback.positionMs else 0L,
+        durationMs = clipDuration,
+        muted = muted,
+        scrubbing = bound && playback.scrubbing,
+        scrubPositionMs = playback.scrubPositionMs,
+        onTogglePlay = { playback.togglePlay() },
+        onSeekBack = {
+            if (bound) playback.seekTo((playback.positionMs - 5_000L).coerceAtLeast(0L))
+        },
+        onScrubChange = { ms ->
+            playback.scrubbing = true
+            playback.scrubPositionMs = ms
+        },
+        onScrubFinished = {
+            if (playback.scrubbing) {
+                playback.seekTo(playback.scrubPositionMs)
+                playback.scrubbing = false
+            }
+        },
+        onToggleMute = onToggleMute,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Optical liquid-glass playback scrubber paired with MaterialGlass [app.silvr.glass.GlassMediaControls]
+ * (morphing Play/Pause pill with beading skip-back and mute buttons) refracting the live
+ * `SURFACE_TYPE_TEXTURE_VIEW` video (`blurRadius = 1 dp`).
  */
 @Composable
 internal fun ClipTransportBar(
@@ -489,82 +532,101 @@ internal fun ClipTransportBar(
     onScrubFinished: () -> Unit,
     onToggleMute: () -> Unit,
     modifier: Modifier = Modifier,
+    onSeekBack: (() -> Unit)? = null,
 ) {
     val haptics = LocalHaptics.current
-    val reducedMotion = rememberReducedMotion()
+    val scheme = androidx.compose.material3.MaterialTheme.colorScheme
     val shownMs = if (scrubbing) scrubPositionMs else positionMs
     val safeDuration = durationMs.coerceAtLeast(0L)
-    val matteScrim = SilvrColors.photoMatte.copy(alpha = 0.78f)
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    do {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { if (it.positionChanged()) it.consume() }
-                    } while (event.changes.any { it.pressed })
-                }
-            },
-        shape = SilvrShape.LargeIncreased,
-        color = matteScrim,
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(Space.x3),
     ) {
-        Column(
-            Modifier
+        app.silvr.glass.GlassMediaControls(
+            playing = isPlaying,
+            onPlayingChange = {
+                haptics?.tick()
+                onTogglePlay()
+            },
+            onLeadingAction = {
+                haptics?.tick()
+                if (onSeekBack != null) onSeekBack() else onScrubChange((shownMs - 5_000L).coerceAtLeast(0L))
+            },
+            onTrailingAction = {
+                haptics?.selection()
+                onToggleMute()
+            },
+            showSides = true,
+            leadingIcon = Symbol.Reset.res,
+            leadingDescription = "Back 5 seconds",
+            trailingIcon = if (muted) Symbol.SoundOff.res else Symbol.Sound.res,
+            trailingDescription = if (muted) "Unmute" else "Mute",
+            colors = app.silvr.glass.GlassMediaControlsDefaults.colors(
+                sideContainerColor = SilvrColors.photoMatteGlass,
+                sideContentColor = if (muted) SilvrColors.onPhotoMatteVariant else SilvrColors.onPhotoMatte,
+                pausedContainerColor = SilvrColors.photoMatteGlass,
+                pausedContentColor = SilvrColors.onPhotoMatte,
+                playingContainerColor = scheme.primary,
+                playingContentColor = scheme.onPrimary,
+            ),
+            appearance = SilvrGlass.LivePanelAppearance,
+            tintAlpha = SilvrGlass.TintAlphaPhoto,
+        )
+
+        Box(
+            modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = Space.x3, vertical = Space.x1),
-        ) {
-            SilvrSlider(
-                value = playbackFraction(shownMs, safeDuration),
-                onValueChange = { fraction ->
-                    onScrubChange(scrubPositionMs(fraction, safeDuration))
+                .adaptiveGlass(
+                    cornerRadius = SilvrGlass.CornerPanel,
+                    tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                    appearance = SilvrGlass.LivePanelAppearance,
+                )
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        } while (event.changes.any { it.pressed })
+                    }
                 },
-                range = 0f..1f,
-                description = "Playback position",
-                valueText = "${formatTimestamp(shownMs)} of ${formatTimestamp(safeDuration)}",
-                enabled = safeDuration > 0L,
-                onValueChangeFinished = onScrubFinished,
-            )
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Space.x4, vertical = Space.x2),
             ) {
-                IconButton(
-                    onClick = {
-                        haptics?.tick()
-                        onTogglePlay()
+                SilvrSlider(
+                    value = playbackFraction(shownMs, safeDuration),
+                    onValueChange = { fraction ->
+                        onScrubChange(scrubPositionMs(fraction, safeDuration))
                     },
-                    modifier = Modifier.semantics {
-                        contentDescription = if (isPlaying) "Pause" else "Play"
-                    },
-                    shapes = IconButtonDefaults.shapes(
-                        shape = SilvrShape.Full,
-                        pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                    ),
+                    range = 0f..1f,
+                    description = "Playback position",
+                    valueText = "${formatTimestamp(shownMs)} of ${formatTimestamp(safeDuration)}",
+                    enabled = safeDuration > 0L,
+                    onValueChangeFinished = onScrubFinished,
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        painterResource(if (isPlaying) Symbol.Pause.res else Symbol.Play.res),
-                        contentDescription = null,
-                        tint = SilvrColors.onPhotoMatte,
+                    Text(
+                        formatTimestamp(shownMs),
+                        color = SilvrColors.onPhotoMatte,
+                        style = Silvr.tabular.small,
+                        maxLines = 1,
+                    )
+                    Text(
+                        formatTimestamp(safeDuration),
+                        color = SilvrColors.onPhotoMatteVariant,
+                        style = Silvr.tabular.small,
+                        maxLines = 1,
                     )
                 }
-                Text(
-                    "${formatTimestamp(shownMs)} / ${formatTimestamp(safeDuration)}",
-                    modifier = Modifier.weight(1f),
-                    color = SilvrColors.onPhotoMatte,
-                    style = Silvr.tabular.small,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                )
-                MuteToggleButton(
-                    muted = muted,
-                    onToggle = {
-                        haptics?.selection()
-                        onToggleMute()
-                    },
-                )
             }
         }
     }
