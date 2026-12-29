@@ -97,11 +97,16 @@ void main() {
             : (0.9 + gamma * logRel);
         vec3 p = clamp(density / dmax, isPositive ? 0.005 : 0.02, 0.98);
         uvec3 s = uvec3(uvec2(gl_FragCoord.xy), uint(uGrainSeed));
-        vec3 n = uGrainBlur.x * gaussian3(s)
-               + uGrainBlur.y * (gaussian3(s + uvec3(1u, 0u, 0u)) + gaussian3(s - uvec3(1u, 0u, 0u))
-                               + gaussian3(s + uvec3(0u, 1u, 0u)) + gaussian3(s - uvec3(0u, 1u, 0u)));
+        vec3 n;
         if (uBw > 0.5) {
-            n = vec3(n.g);
+            float g = uGrainBlur.x * gaussianG(s)
+                    + uGrainBlur.y * (gaussianG(s + uvec3(1u, 0u, 0u)) + gaussianG(s - uvec3(1u, 0u, 0u))
+                                    + gaussianG(s + uvec3(0u, 1u, 0u)) + gaussianG(s - uvec3(0u, 1u, 0u)));
+            n = vec3(g);
+        } else {
+            n = uGrainBlur.x * gaussian3(s)
+              + uGrainBlur.y * (gaussian3(s + uvec3(1u, 0u, 0u)) + gaussian3(s - uvec3(1u, 0u, 0u))
+                              + gaussian3(s + uvec3(0u, 1u, 0u)) + gaussian3(s - uvec3(0u, 1u, 0u)));
         }
         vec3 dDensity = uGrainSigma * 2.0 * sqrt(p * (1.0 - p)) * n;
         e *= exp2(dDensity / gamma * 3.3219281);

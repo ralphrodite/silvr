@@ -259,7 +259,7 @@ internal fun SettingsContent(
                 }
             }
 
-            ListGroup(count = 3, title = "Viewfinder") { index, shape ->
+            ListGroup(count = 4, title = "Viewfinder") { index, shape ->
                 when (index) {
                     0 -> ChoiceListRow(
                         "Exposure meter",
@@ -281,13 +281,20 @@ internal fun SettingsContent(
                         shape = shape,
                         description = "Highlights sharp edges briefly while you tap to focus.",
                     )
-                    else -> SwitchRow(
+                    2 -> SwitchRow(
                         title = "Grid and level",
                         checked = settings.grid,
                         onCheckedChange = { v -> onChange { it.copy(grid = v) } },
                         shape = shape,
                         description = "Thirds lines and a level line over the viewfinder.",
                         leading = Symbol.GridOn,
+                    )
+                    else -> SwitchRow(
+                        title = "Reduce glass effects",
+                        checked = settings.reduceGlassEffects,
+                        onCheckedChange = { v -> onChange { it.copy(reduceGlassEffects = v) } },
+                        shape = shape,
+                        description = "Uses high-contrast smoked surfaces instead of live refraction and blur.",
                     )
                 }
             }
@@ -409,7 +416,7 @@ internal fun SettingsContent(
                     shape = shape,
                     value = "GPL-3.0",
                     valueColor = scheme.primary,
-                    description = "Silvr 0.1.0 · negs film engine, spektrafilm profiles, rawler, Google Sans Flex, Material Symbols.",
+                    description = "Silvr 0.1.0 · negs film engine, spektrafilm, MaterialGlass, rawler, Google Sans Flex, Material Symbols.",
                     leading = Symbol.Info,
                     onClick = { showLicenses = true },
                 )
@@ -427,6 +434,7 @@ private val openSourceNotices = listOf(
     LicenseNotice("Silvr", "GPL-3.0-only", "Android film camera and darkroom editor."),
     LicenseNotice("negs film engine", "GPL-3.0-only", "Spectral film emulation engine by Noah Haasis, Andrea Volpato (spektrafilm), turbasvin, and yosoyelchris."),
     LicenseNotice("rawler", "LGPL-2.1", "DNG and camera RAW decoder from dnglab."),
+    LicenseNotice("MaterialGlass", "MIT", "Optical AGSL liquid-glass shader and Material 3 Expressive glass components by Rikin Marfatia (Copyright © 2026)."),
     LicenseNotice("Film profiles & spectral tables", "CC BY-SA 4.0", "spektrafilm, vkdt (Johannes Hanatos), Fotufilm (MUAStudio Inc.), Athanor (Alchemy Color), and viewfinder LUTs."),
     LicenseNotice("Film borders", "MIT · CC BY-SA 4.0", "120 border from romnn/film-borders (MIT); 35 mm strip from Wikimedia Commons (CC BY-SA 4.0)."),
     LicenseNotice("Google Sans Flex & Barlow Condensed", "SIL OFL 1.1", "UI variable typeface and 35 mm edge-print font."),

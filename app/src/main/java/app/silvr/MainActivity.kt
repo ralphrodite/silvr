@@ -386,8 +386,13 @@ private fun App(s: Services) {
     var thumbRect by remember { mutableStateOf<Rect?>(null) }
     var editorSwitchStep by remember { mutableIntStateOf(0) }
     val thumbOrigin = remember(thumbRect, rootSize) { thumbTransformOrigin(thumbRect, rootSize) }
+    val thermalQuality by s.quality.collectAsState()
     val reducedMotion = rememberReducedMotion()
-    SilvrTheme(filmTheme = activeFilmTheme) {
+    SilvrTheme(
+        filmTheme = activeFilmTheme,
+        thermalQuality = thermalQuality,
+        reduceGlassEffects = settings.reduceGlassEffects,
+    ) {
         val spatialFloat = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.defaultSpatialSpec()
         val spatialOffset = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.defaultSpatialSpec()
         val effectsFloat = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()

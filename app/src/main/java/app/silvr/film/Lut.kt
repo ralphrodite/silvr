@@ -10,17 +10,41 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlin.concurrent.thread
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /** A film look as a 3D LUT: RGB8, red fastest, then green, then blue. [key] names what made it. */
 class Lut(val key: String, val size: Int, val volume: ByteBuffer)
 
+/** Bounded access-order LRU cache of parsed 3D LUTs (~108 KB per 33³ RGB8 entry). */
+internal class LutMemoryLru(private val maxEntries: Int = MAX_MEMORY_ENTRIES) {
+    private val map = object : LinkedHashMap<String, Lut>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Lut>?): Boolean = size > maxEntries
+    }
+
+    @Synchronized fun get(key: String): Lut? = map[key]
+
+    @Synchronized fun put(lut: Lut): Lut {
+        map[lut.key] = lut
+        return lut
+    }
+
+    @Synchronized fun size(): Int = map.size
+
+    @Synchronized fun keys(): List<String> = map.keys.toList()
+
+    companion object {
+        const val MAX_MEMORY_ENTRIES = 10
+    }
+}
+
 /**
  * The live viewfinder's LUTs. A stock with a baked LUT shows it at once; negs then exports
  * the stock's colour and tone on its paper (no grain or halation: the viewfinder adds its
- * own), which matches what develops, and covers every negs stock. Exports are cached, so
- * each film and paper is made once.
+ * own), which matches what develops, and covers every negs stock. Exports are cached on disk
+ * (each film and paper made once) and the most recently used [LutMemoryLru.MAX_MEMORY_ENTRIES]
+ * volumes stay resident in RAM so swiping between stocks needs zero disk reads.
  */
 class LutCache(
     private val context: Context,
@@ -28,48 +52,79 @@ class LutCache(
     private val catalog: suspend () -> NegsCatalog,
 ) {
     // v3: authentic per-stock target print papers replace uniform kodak_supra_endura.
-    private val dir = File(context.filesDir, "luts-negs-v3").apply {
-        mkdirs()
-        File(context.filesDir, "luts-negs-v2").deleteRecursively()
-        File(context.filesDir, "luts-negs").deleteRecursively()
-    }
+    private val dir = File(context.filesDir, "luts-negs-v3")
     private val exportLock = Mutex()
+    private val memory = LutMemoryLru()
+
+    init {
+        // Offload legacy v1/v2 directory deletion and dir creation off the Main thread at startup.
+        val filesDir = context.filesDir
+        thread(name = "lut-cleanup", isDaemon = true) {
+            dir.mkdirs()
+            try { File(filesDir, "luts-negs-v2").deleteRecursively() } catch (_: Throwable) {}
+            try { File(filesDir, "luts-negs").deleteRecursively() } catch (_: Throwable) {}
+        }
+    }
 
     /** The LUT shipped in the APK, if the stock has one. */
-    fun baked(stock: FilmStock): Lut? =
-        if (stock.baked) Lut("baked:${stock.id}", stock.lutSize, FilmLibrary.lutVolume(context, stock)) else null
+    fun baked(stock: FilmStock): Lut? {
+        if (!stock.baked) return null
+        val key = "baked:${stock.id}"
+        memory.get(key)?.let { return it }
+        return memory.put(Lut(key, stock.lutSize, FilmLibrary.lutVolume(context, stock)))
+    }
 
     /** negs' LUT for [stock] if it was exported before, without asking the engine. */
     suspend fun cachedNegs(stock: FilmStock): Lut? {
         val paper = catalog().paperFor(stock.id)
+        val key = "negs:${stock.id}:$paper"
+        memory.get(key)?.let { return it }
         val file = File(dir, "${stock.id}__$paper.rgb")
-        return if (file.length() == (SIZE * SIZE * SIZE * 3).toLong()) Lut("negs:${stock.id}:$paper", SIZE, read(file)) else null
+        return if (file.length() == EXPECTED_BYTES) memory.put(Lut(key, SIZE, read(file))) else null
+    }
+
+    /**
+     * Ensures negs' LUT for [stock] exists on disk without reading the `.rgb` volume into RAM or
+     * polluting the active 10-entry in-memory LRU (used by background pre-export in `CameraScreen`).
+     */
+    suspend fun ensureExported(stock: FilmStock) {
+        val cat = catalog()
+        val paper = cat.paperFor(stock.id)
+        val file = File(dir, "${stock.id}__$paper.rgb")
+        if (file.length() == EXPECTED_BYTES) return
+        exportToDisk(stock.id, paper, cat.positive(stock.id), file)
     }
 
     /** negs' LUT for [stock] on its paper, exported on first use. */
     suspend fun negs(stock: FilmStock): Lut {
-        val catalog = catalog()
-        val paper = catalog.paperFor(stock.id)
+        val cat = catalog()
+        val paper = cat.paperFor(stock.id)
         val key = "negs:${stock.id}:$paper"
+        memory.get(key)?.let { return it }
         val file = File(dir, "${stock.id}__$paper.rgb")
-        val bytes = SIZE * SIZE * SIZE * 3
-        if (file.length() == bytes.toLong()) return Lut(key, SIZE, read(file))
+        if (file.length() == EXPECTED_BYTES) return memory.put(Lut(key, SIZE, read(file)))
+        val volume = exportToDisk(stock.id, paper, cat.positive(stock.id), file) ?: read(file)
+        return memory.put(Lut(key, SIZE, volume))
+    }
 
-        return exportLock.withLock {
-            if (file.length() == bytes.toLong()) return@withLock Lut(key, SIZE, read(file))
+    /** Exports [stockId] on [paper] to [file] under [exportLock]; returns the parsed volume if exported now, or null if already on disk. */
+    private suspend fun exportToDisk(stockId: String, paper: String, positive: Boolean, file: File): ByteBuffer? =
+        exportLock.withLock {
+            if (file.length() == EXPECTED_BYTES) return@withLock null
+            dir.mkdirs()
             val token = UUID.randomUUID().toString()
-            val cube = File(engine.scratch, "lut-${stock.id}-$token.cube")
+            val cube = File(engine.scratch, "lut-$stockId-$token.cube")
             // Baked LUTs take linear light where 1.0 is 4 stops over middle grey; negs' LUT takes
             // sRGB with white at 1.0, so expose it up to match: 0.18 × 2⁴ = 2.88.
             val params = JSONObject()
                 .put("camera", JSONObject().put("exposure_compensation_ev", HEADROOM_EV.toDouble()))
                 // Or the print would cancel the headroom exposure (see Recipe.enlarger).
                 .put("enlarger", JSONObject().put("print_exposure_compensation", false))
-            if (catalog.positive(stock.id)) params.put("io", JSONObject().put("scan_film", true))
+            if (positive) params.put("io", JSONObject().put("scan_film", true))
             val temp = File(dir, "${file.name}.$token.tmp")
             try {
                 engine.session.withLock {
-                    engine.exportLut(stock.id, paper, cube, SIZE, params)
+                    engine.exportLut(stockId, paper, cube, SIZE, params)
                 }
                 val volume = parseCube(cube)
                 temp.outputStream().channel.use { it.write(volume.duplicate()) }
@@ -77,13 +132,12 @@ class LutCache(
                     file.delete()
                     temp.renameTo(file)
                 }
-                Lut(key, SIZE, volume)
+                volume
             } finally {
                 cube.delete()
                 temp.delete()
             }
         }
-    }
 
     private fun read(file: File): ByteBuffer {
         val buffer = ByteBuffer.allocateDirect(file.length().toInt()).order(ByteOrder.nativeOrder())
@@ -96,7 +150,33 @@ class LutCache(
 
     companion object {
         const val SIZE = 33
+        const val EXPECTED_BYTES = (SIZE * SIZE * SIZE * 3).toLong()
         val HEADROOM_EV = (ln(0.18 * 16.0) / ln(2.0)).toFloat()
+
+        /**
+         * Pure file-existence + atomic-write helper for zero-read [ensureExported] semantics,
+         * testable on JVM without Android `Context` or `NegsEngine`.
+         */
+        internal suspend fun ensureExportedFile(
+            file: File,
+            expectedBytes: Long = EXPECTED_BYTES,
+            export: suspend () -> ByteBuffer,
+        ): Boolean {
+            if (file.length() == expectedBytes) return false
+            file.parentFile?.mkdirs()
+            val volume = export()
+            val temp = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.tmp")
+            try {
+                temp.outputStream().channel.use { it.write(volume.duplicate().apply { rewind() }) }
+                if (!temp.renameTo(file)) {
+                    file.delete()
+                    temp.renameTo(file)
+                }
+            } finally {
+                temp.delete()
+            }
+            return true
+        }
 
         /** A .cube file's table (red fastest, as .cube orders it) as RGB8. */
         fun parseCube(file: File): ByteBuffer {

@@ -57,14 +57,30 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
     private var lutKey: String? = null
     private var lutSize = 0
 
+    // Per-pipeline scratch & caches (GL thread only): zero allocations in the 60fps render loop.
+    private val cachedHaloWeights = Array(4) { FloatArray(3) }
+    private var cachedHaloStockId: String? = null
+    private var cachedHaloAmount = Float.NaN
+
+    private val cachedGrainSigma = FloatArray(3)
+    private var cachedGrainStockId: String? = null
+    private var cachedGrainAmount = Float.NaN
+    private var cachedGrainPixelUm = Float.NaN
+    private var cachedGrainBlurCenter = 1f
+    private var cachedGrainBlurNeighbor = 0f
+
     /** Which LUT is loaded ([Lut.key]). */
     val loadedLutKey: String? get() = lutKey
 
     fun setLut(lut: Lut) {
-        deleteTexture(lutTexture)
-        lutTexture = newLutTexture(lut.volume, lut.size)
+        if (lutTexture != 0 && lut.size == lutSize) {
+            updateLutTexture(lutTexture, lut.volume, lut.size)
+        } else {
+            deleteTexture(lutTexture)
+            lutTexture = newLutTexture(lut.volume, lut.size)
+            lutSize = lut.size
+        }
         lutKey = lut.key
-        lutSize = lut.size
     }
 
     /**
@@ -81,14 +97,27 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
         compare: Boolean = false,
         camera: FloatArray = app.silvr.film.CameraColor.IDENTITY,
     ) {
+        if (compare) {
+            target.bind()
+            film.use()
+            film.texture("uSrc", 0, sourceTarget, source)
+            film.setMat4("uSrcMatrix", srcMatrix)
+            setHlg(film)
+            film.set("uCompare", 1f)
+            quad.draw()
+            return
+        }
+
         val w = target.width
         val h = target.height
         val pixelUm = pixelPitchUm(settings.filmFormatMm ?: stock.filmFormatMm, w, h)
         val gain = 2f.pow(settings.filmEv) * stock.lutInputScale
-        val scatter = scatterStep(stock, pixelUm, w, h)
+        val scatterSpacing = scatterSpacingPx(stock, pixelUm)
+        val scatterX = if (scatterSpacing > 0f) scatterSpacing / w else 0f
+        val scatterY = if (scatterSpacing > 0f) scatterSpacing / h else 0f
 
-        val haloOn = !compare && settings.halationAmount > 0f && stock.halation.strength.any { it > 0f }
-        if (haloOn) renderHalation(stock, source, srcMatrix, gain, scatter, pixelUm, w, h, settings.halationAmount, camera)
+        val haloOn = settings.halationAmount > 0f && hasHalation(stock)
+        if (haloOn) renderHalation(stock, source, srcMatrix, gain, scatterX, scatterY, pixelUm, w, h, camera)
 
         target.bind()
         film.use()
@@ -97,36 +126,63 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
         film.set("uGain", gain)
         film.setMat3("uCamera", camera)
         setHlg(film)
-        film.set("uScatter", scatter.first, scatter.second)
+        film.set("uScatter", scatterX, scatterY)
         film.texture("uLut", 1, GLES30.GL_TEXTURE_3D, lutTexture)
         film.set("uLutSize", lutSize.toFloat())
         film.set("uLutScale", stock.lutInputScale)
-        film.set("uCompare", if (compare) 1f else 0f)
+        film.set("uCompare", 0f)
         film.set("uPositive", if (stock.reversal) 1f else 0f)
         film.set("uBw", if (stock.bw) 1f else 0f)
         film.set("uHaloOn", if (haloOn) 1f else 0f)
         if (haloOn) {
-            val weights = haloWeights(stock, settings.halationAmount)
-            for (k in 0 until 3) {
-                film.texture("uHalo${k + 1}", 2 + k, halo[k].target!!.texture)
-                film.set3("uHaloW${k + 1}", weights[k])
-            }
+            val weights = haloWeightsCached(stock, settings.halationAmount)
+            film.texture("uHalo1", 2, halo[0].target!!.texture)
+            film.set3("uHaloW1", weights[0])
+            film.texture("uHalo2", 3, halo[1].target!!.texture)
+            film.set3("uHaloW2", weights[1])
+            film.texture("uHalo3", 4, halo[2].target!!.texture)
+            film.set3("uHaloW3", weights[2])
             film.set3("uHaloNorm", weights[3])
         }
         if (settings.grainAmount > 0f) {
-            film.set3("uGrainSigma", grainSigma(stock, settings.grainAmount, pixelUm))
-            val blurWeights = grainBlurWeights(stock)
-            film.set("uGrainBlur", blurWeights.first, blurWeights.second)
+            ensureGrainCache(stock, settings.grainAmount, pixelUm)
+            film.set3("uGrainSigma", cachedGrainSigma)
+            film.set("uGrainBlur", cachedGrainBlurCenter, cachedGrainBlurNeighbor)
         } else {
-            film.set3("uGrainSigma", floatArrayOf(0f, 0f, 0f))
+            film.set3("uGrainSigma", ZERO3)
         }
         film.set("uGrainSeed", (frameSeed and 0xFFFF).toFloat())
         quad.draw()
     }
 
+    private fun haloWeightsCached(stock: FilmStock, amount: Float): Array<FloatArray> {
+        if (cachedHaloStockId != stock.id || cachedHaloAmount != amount) {
+            fillHaloWeights(stock, amount, cachedHaloWeights)
+            cachedHaloStockId = stock.id
+            cachedHaloAmount = amount
+        }
+        return cachedHaloWeights
+    }
+
+    private fun ensureGrainCache(stock: FilmStock, grainAmount: Float, pixelUm: Float) {
+        if (cachedGrainStockId == stock.id && cachedGrainAmount == grainAmount && cachedGrainPixelUm == pixelUm) return
+        fillGrainSigma(stock, grainAmount, pixelUm, cachedGrainSigma)
+        if (cachedGrainStockId != stock.id) {
+            val blurPx = stock.grain.blurPx
+            val n = exp(-1f / (2f * blurPx * blurPx))
+            val norm = 1f + 4f * n
+            cachedGrainBlurCenter = 1f / norm
+            cachedGrainBlurNeighbor = n / norm
+        }
+        cachedGrainStockId = stock.id
+        cachedGrainAmount = grainAmount
+        cachedGrainPixelUm = pixelUm
+    }
+
     private fun renderHalation(
-        stock: FilmStock, source: Int, srcMatrix: FloatArray, gain: Float, scatter: Pair<Float, Float>,
-        pixelUm: Float, w: Int, h: Int, amount: Float, camera: FloatArray) {
+        stock: FilmStock, source: Int, srcMatrix: FloatArray, gain: Float,
+        scatterX: Float, scatterY: Float, pixelUm: Float, w: Int, h: Int, camera: FloatArray,
+    ) {
         val sigmaPx = stock.halation.firstSigmaUm[0] / pixelUm
         // Blur at a resolution where sigma is 2-4 texels so the 16-tap kernel covers 3 sigma.
         val factor = max(1, ceil(sigmaPx / 4f).toInt())
@@ -142,16 +198,31 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
         prefilter.set("uGain", gain)
         prefilter.setMat3("uCamera", camera)
         setHlg(prefilter)
-        prefilter.set("uScatter", scatter.first, scatter.second)
+        prefilter.set("uScatter", scatterX, scatterY)
         quad.draw()
 
         // Three successive blurs of the same sigma give sigma * sqrt(1, 2, 3): spektrafilm's
-        // bounce widths.
+        // bounce widths. Bind the blur program and kernel uniforms once for all 6 passes.
+        val kernel = GaussianKernel.of(sigma)
+        val stepX = 1f / lw
+        val stepY = 1f / lh
+        val temp = haloTemp.get(lw, lh)
+        blur.use()
+        blur.set("uCenter", kernel.center)
+        blur.setInt("uTaps", kernel.taps)
+        blur.set1v("uOffsets", kernel.offsets, 8)
+        blur.set1v("uWeights", kernel.weights, 8)
         var input = src.texture
         for (k in 0 until 3) {
-            gaussian(input, haloTemp.get(lw, lh), sigma, 1f / lw, 0f)
+            temp.bind()
+            blur.texture("uTex", 0, input)
+            blur.set("uStep", stepX, 0f)
+            quad.draw()
             val out = halo[k].get(lw, lh)
-            gaussian(haloTemp.target!!.texture, out, sigma, 0f, 1f / lh)
+            out.bind()
+            blur.texture("uTex", 0, temp.texture)
+            blur.set("uStep", 0f, stepY)
+            quad.draw()
             input = out.texture
         }
     }
@@ -170,29 +241,25 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
         }
     }
 
-    private fun gaussian(input: Int, out: RenderTarget, sigma: Float, dx: Float, dy: Float) {
-        val kernel = GaussianKernel.of(sigma)
-        out.bind()
-        blur.use()
-        blur.texture("uTex", 0, input)
-        blur.set("uStep", dx, dy)
-        blur.set("uCenter", kernel.center)
-        blur.setInt("uTaps", kernel.taps)
-        blur.set1v("uOffsets", kernel.offsets, 8)
-        blur.set1v("uWeights", kernel.weights, 8)
-        quad.draw()
-    }
-
     fun release() {
         film.release(); prefilter.release(); blur.release(); quad.release()
         haloSource.release(); haloTemp.release(); halo.forEach { it.release() }
         deleteTexture(lutTexture)
         lutTexture = 0
         lutKey = null
+        lutSize = 0
+        cachedHaloStockId = null
+        cachedGrainStockId = null
     }
 
     internal companion object {
         const val NEG_DMAX = 2.2f
+        private val ZERO3 = floatArrayOf(0f, 0f, 0f)
+
+        private fun hasHalation(stock: FilmStock): Boolean {
+            val s = stock.halation.strength
+            return s[0] > 0f || s[1] > 0f || s[2] > 0f
+        }
 
         /** Physical size of one pixel on a [filmFormatMm] film gate in microns. */
         fun pixelPitchUm(filmFormatMm: Float, w: Int, h: Int): Float =
@@ -202,8 +269,7 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
         fun pixelPitchUm(stock: FilmStock, w: Int, h: Int): Float =
             pixelPitchUm(stock.filmFormatMm, w, h)
 
-        /** spektrafilm's in-emulsion scatter as one Gaussian, approximated by a spaced 3x3 binomial. */
-        fun scatterStep(stock: FilmStock, pixelUm: Float, w: Int, h: Int): Pair<Float, Float> {
+        internal fun scatterSpacingPx(stock: FilmStock, pixelUm: Float): Float {
             val hal = stock.halation
             val core = hal.scatterCoreUm[1]
             val tail = hal.scatterTailUm[1]
@@ -211,36 +277,53 @@ class FilmPipeline(shaders: ShaderSource, camera: Boolean, private val hlg: HlgS
             // An exponential tail with decay constant t has variance 2 t^2 along each axis.
             val sigmaUm = sqrt((1f - weight) * core * core + weight * 2f * tail * tail)
             val sigmaPx = sigmaUm / pixelUm
-            if (sigmaPx < 0.45f) return 0f to 0f
-            val spacing = sigmaPx / 0.7071f
-            return spacing / w to spacing / h
+            return if (sigmaPx < 0.45f) 0f else sigmaPx / 0.7071f
+        }
+
+        /** spektrafilm's in-emulsion scatter as one Gaussian, approximated by a spaced 3x3 binomial. */
+        fun scatterStep(stock: FilmStock, pixelUm: Float, w: Int, h: Int): Pair<Float, Float> {
+            val spacing = scatterSpacingPx(stock, pixelUm)
+            return if (spacing <= 0f) 0f to 0f else (spacing / w) to (spacing / h)
+        }
+
+        /** Fills [out] (4×3) in place with per-bounce, per-channel weights and renormalization factor. */
+        fun fillHaloWeights(stock: FilmStock, amount: Float, out: Array<FloatArray>) {
+            val hal = stock.halation
+            val bounces = min(3, max(1, hal.bounces))
+            val d0 = 1f
+            val d1 = if (1 < bounces) hal.bounceDecay else 0f
+            val d2 = if (2 < bounces) hal.bounceDecay * hal.bounceDecay else 0f
+            val total = d0 + d1 + d2
+            for (c in 0 until 3) {
+                val strength = hal.strength[c] * amount
+                out[0][c] = strength * d0 / total
+                out[1][c] = strength * d1 / total
+                out[2][c] = strength * d2 / total
+                out[3][c] = if (hal.renormalize) 1f / (1f + strength) else 1f
+            }
         }
 
         /** Per-bounce, per-channel weights, then the renormalization factor. */
-        fun haloWeights(stock: FilmStock, amount: Float): Array<FloatArray> {
-            val hal = stock.halation
-            val bounces = min(3, max(1, hal.bounces))
-            val decay = FloatArray(3) { k -> if (k < bounces) hal.bounceDecay.pow(k) else 0f }
-            val total = decay.sum()
-            val out = Array(4) { FloatArray(3) }
-            for (c in 0 until 3) {
-                val strength = hal.strength[c] * amount
-                for (k in 0 until 3) out[k][c] = strength * decay[k] / total
-                out[3][c] = if (hal.renormalize) 1f / (1f + strength) else 1f
+        fun haloWeights(stock: FilmStock, amount: Float): Array<FloatArray> =
+            Array(4) { FloatArray(3) }.also { fillHaloWeights(stock, amount, it) }
+
+        /** Fills [out] (3) in place with per-channel dye-cloud density std-dev (`uGrainSigma`). */
+        fun fillGrainSigma(stock: FilmStock, grainAmount: Float, pixelUm: Float, out: FloatArray) {
+            if (grainAmount <= 0f) {
+                out[0] = 0f; out[1] = 0f; out[2] = 0f
+                return
             }
-            return out
+            val grain = stock.grain
+            val pixelArea = pixelUm * pixelUm
+            for (c in 0 until 3) {
+                val particles = (pixelArea / (grain.particleAreaUm2 * grain.particleScale[c])).coerceAtLeast(1f)
+                out[c] = NEG_DMAX * 0.5f / sqrt(particles) * grainAmount
+            }
         }
 
         /** Per-channel dye-cloud density std-dev (`uGrainSigma`) at the given pixel pitch. */
-        fun grainSigma(stock: FilmStock, grainAmount: Float, pixelUm: Float): FloatArray {
-            if (grainAmount <= 0f) return floatArrayOf(0f, 0f, 0f)
-            val grain = stock.grain
-            val pixelArea = pixelUm * pixelUm
-            return FloatArray(3) { c ->
-                val particles = (pixelArea / (grain.particleAreaUm2 * grain.particleScale[c])).coerceAtLeast(1f)
-                NEG_DMAX * 0.5f / sqrt(particles) * grainAmount
-            }
-        }
+        fun grainSigma(stock: FilmStock, grainAmount: Float, pixelUm: Float): FloatArray =
+            FloatArray(3).also { fillGrainSigma(stock, grainAmount, pixelUm, it) }
 
         /** Center and 4-neighbor weights (`uGrainBlur`) for the 5-tap cross grain correlation filter. */
         fun grainBlurWeights(stock: FilmStock): Pair<Float, Float> {

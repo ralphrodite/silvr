@@ -328,10 +328,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
     @Volatile private var afSettled = false
     @Volatile private var settledFocus: Float? = null
     @Volatile private var rgbFromCamera: FloatArray? = null
-    private var lastCcm: FloatArray? = null
-    /** The camera's grey the viewfinder's Lab cast was last worked out from, and that cast. */
-    private var lastNeutral: FloatArray? = null
-    private var lastCast: FloatArray? = null
+    private val colorMemo = app.silvr.film.ViewfinderColorMemo(NEUTRAL_EPSILON)
 
     /**
      * Which Lab white balance cast the viewfinder previews, so it shows the warmth the develop
@@ -342,7 +339,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
         set(value) {
             if (field == value) return
             field = value
-            cameraHandler.post { lastCcm = null }
+            cameraHandler.post { colorMemo.reset() }
         }
 
     private val captureLock = Any()
@@ -793,7 +790,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
             lensAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
 
             calibration = runCatching { readCalibration(chars) }.getOrNull()
-            lastCcm = null
+            colorMemo.reset()
             renderer.cameraColor = CameraColor.IDENTITY
             renderer.hlgGain = PreviewHdr.gain(hlgGainProp) ?: app.silvr.film.Hlg.referenceWhiteGain.toFloat()
             renderer.sourceHlg = if (previewStream.hlg) hlg else null
@@ -1738,18 +1735,19 @@ class CameraController(private val context: Context, private val renderer: Viewf
      */
     private fun updateViewfinderColor(t: ColorSpaceTransform, neutral: Array<Rational>?) {
         val rgb = rgbFromCamera ?: return
-        val ccm = FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
-        val grey = neutral?.takeIf { it.size >= 3 }?.let { n -> FloatArray(3) { n[it].toFloat() } }
-        val greyMoved = grey == null || lastNeutral == null ||
-            (0 until 3).any { kotlin.math.abs(grey[it] - lastNeutral!![it]) > NEUTRAL_EPSILON }
-        if (lastCcm?.contentEquals(ccm) == true && !greyMoved) return
-        val first = lastCcm == null
-        lastCcm = ccm
-        if (greyMoved) {
-            lastNeutral = grey
-            lastCast = labCast(grey)
+        val ccm = colorMemo.ccmScratch
+        for (i in 0 until 9) ccm[i] = t.getElement(i % 3, i / 3).toFloat()
+        val hasNeutral = if (neutral != null && neutral.size >= 3) {
+            val ns = colorMemo.neutralScratch
+            ns[0] = neutral[0].toFloat()
+            ns[1] = neutral[1].toFloat()
+            ns[2] = neutral[2].toFloat()
+            true
+        } else {
+            false
         }
-        val correction = CameraColor.correction(rgb, ccm).let { c -> lastCast?.let { CameraColor.multiply(it, c) } ?: c }
+        val first = colorMemo.isFirst
+        val correction = colorMemo.update(rgb, hasNeutral, ::labCast) ?: return
         renderer.cameraColor = correction
         if (first) Log.i(TAG, "viewfinder colour: CCM ${ccm.joinToString { "%.3f".format(it) }} → correction ${correction.joinToString { "%.3f".format(it) }}")
     }
@@ -2503,18 +2501,20 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     fun setWhiteBalance(kelvin: Int?) {
         wbKelvin = kelvin
-        if (kelvin == null) {
-            lastCcm = null
-        } else {
+        var manualCcm: FloatArray? = null
+        if (kelvin != null) {
             val cal = calibration
             val rgb = rgbFromCamera
             if (cal != null && rgb != null) {
                 val ccm = cal.ccm(kelvin)
-                lastCcm = ccm
+                manualCcm = ccm
                 renderer.cameraColor = CameraColor.correction(rgb, ccm)
             }
         }
-        cameraHandler.post { applyPreviewRepeating() }
+        cameraHandler.post {
+            if (manualCcm != null) colorMemo.setManualCcm(manualCcm) else colorMemo.reset()
+            applyPreviewRepeating()
+        }
     }
 
     private fun applyWhiteBalance(builder: CaptureRequest.Builder) {

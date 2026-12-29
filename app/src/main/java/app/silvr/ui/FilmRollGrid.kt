@@ -6,22 +6,30 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -44,14 +52,17 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import app.silvr.capture.ClipDevelopQueue
 import app.silvr.capture.RollBrowser
 import app.silvr.capture.RollEntry
@@ -59,23 +70,31 @@ import app.silvr.capture.RollFilter
 import app.silvr.capture.ShotInfo
 import app.silvr.engine.NegsCatalog
 import app.silvr.film.FILM_MAKERS
+import app.silvr.glass.GlassButtonGroup
+import app.silvr.glass.GlassButtonGroupDefaults
+import app.silvr.glass.GlassButtonSize
+import app.silvr.glass.GlassRadialMenu
+import app.silvr.glass.GlassRadialMenuDefaults
+import app.silvr.glass.GlassRadialMenuItem
+import app.silvr.glass.GlassRadialMenuState
+import app.silvr.glass.GlassScope
+import app.silvr.glass.adaptiveGlass
+import app.silvr.glass.glassRadialMenuSource
 import app.silvr.ui.expressive.ChipChoice
+import app.silvr.ui.expressive.GlassReveal
+import app.silvr.ui.expressive.GlassTopIconButton
 import app.silvr.ui.expressive.SilvrDialog
 import app.silvr.ui.expressive.SilvrFloatingToolbar
-import app.silvr.ui.expressive.SilvrScreen
-import app.silvr.ui.expressive.SilvrTopBar
 import app.silvr.ui.expressive.StatusPill
 import app.silvr.ui.expressive.StatusTone
 import app.silvr.ui.expressive.TileDevelopRing
 import app.silvr.ui.expressive.ToolbarItem
-import app.silvr.ui.expressive.silvrToolbarEnter
-import app.silvr.ui.expressive.silvrToolbarExit
 import java.util.Locale
+import kotlin.math.roundToInt
 
-// Silvr Expressive roll grid (docs/plan-ui-rebuild-m3-expressive.md, docs/plan-video-mode.md Step 3):
-// dynamic top bar and scrollable ChipChoice filter bar over a three-column grid on the neutral matte,
-// developing photo and clip tiles marked with the wavy ring, and selection mode driven by a contextual
-// top bar and floating toolbar.
+// Silvr MaterialGlass + Apple HIG roll grid: strictly achromatic #0E0E0E photo matte under a
+// floating optical-glass top header and filter strip, long-press GlassRadialMenu on tiles, wavy
+// developing rings, and a MaterialGlass floating toolbar in selection mode.
 
 internal fun rollFilterLabel(filter: RollFilter): String = when (filter) {
     RollFilter.All -> "All"
@@ -272,6 +291,8 @@ internal fun rollHeaderSubtitle(
     return if (developingCount > 0) "$shots · $developingCount developing" else shots
 }
 
+private data class RollFilmDisplay(val code: String, val word: String)
+
 @Composable
 internal fun FilmRollGrid(
     entries: List<RollEntry>,
@@ -298,37 +319,47 @@ internal fun FilmRollGrid(
     onBatchDelete: () -> Unit,
     clipProgress: ClipDevelopQueue.Progress = ClipDevelopQueue.Progress(),
     onRetryClip: (RollEntry) -> Unit = {},
+    onQuickFavorite: ((RollEntry) -> Unit)? = null,
+    onQuickEdit: ((RollEntry) -> Unit)? = null,
+    onQuickShare: ((RollEntry) -> Unit)? = null,
+    onQuickDelete: ((RollEntry) -> Unit)? = null,
 ) {
+    val haptics = LocalHaptics.current
     val distinctFilms = remember(entries) { RollBrowser.distinctFilmIds(entries) }
     val filtered = remember(entries, filter, filmFilterId) { RollBrowser.filterEntries(entries, filter, filmFilterId) }
     val grouped = remember(filtered) { filtered.groupBy { dayGroupKey(it.info.takenAt) } }
-    val selectedFiltered = filtered.filter { selectedIds[it.shot.id] == true }
-    val selection = summarizeRollSelection(selectedFiltered)
+    val entryById = remember(filtered) { filtered.associateBy { it.shot.id } }
+    val filmDisplayMap = remember(distinctFilms, catalog) {
+        distinctFilms.associateWith { filmId ->
+            val profile = catalog?.profiles?.get(filmId)
+            val theme = FilmPalette.forId(
+                id = filmId,
+                name = profile?.name ?: filmId,
+                bw = profile?.bw == true,
+                reversal = profile?.positive == true,
+                cine = profile?.cine == true,
+            )
+            val word = profile?.name?.let { name ->
+                val maker = name.substringBefore(' ')
+                if (' ' in name && maker.lowercase() in FILM_MAKERS) name.substringAfter(' ') else name
+            } ?: theme.code
+            RollFilmDisplay(theme.code, word)
+        }
+    }
+    val selectedSnapshot = selectedIds.entries.filter { it.value }.map { it.key }.toSet()
+    val selection = remember(filtered, selectedSnapshot) {
+        summarizeRollSelection(filtered.filter { it.shot.id in selectedSnapshot })
+    }
     val chosenCount = selection.totalCount
     val hasSelection = chosenCount > 0
     val developingCount = remember(filtered) { filtered.count { isEntryDeveloping(it.info) } }
+    val clipCount = remember(filtered) { filtered.count { it.isClip } }
     var confirmDelete by remember { mutableStateOf(false) }
     val reducedMotion = rememberReducedMotion()
     val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
     var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val tileOrigins = remember { mutableMapOf<String, TransformOrigin>() }
-
-    fun theme(filmId: String): FilmTheme {
-        val profile = catalog?.profiles?.get(filmId)
-        return FilmPalette.forId(
-            id = filmId,
-            name = profile?.name ?: filmId,
-            bw = profile?.bw == true,
-            reversal = profile?.positive == true,
-            cine = profile?.cine == true,
-        )
-    }
-
-    fun filmWord(filmId: String): String {
-        val name = catalog?.profiles?.get(filmId)?.name ?: return theme(filmId).code
-        val maker = name.substringBefore(' ')
-        return if (' ' in name && maker.lowercase() in FILM_MAKERS) name.substringAfter(' ') else name
-    }
+    val radialMenu = remember { GlassRadialMenuState() }
 
     val headerSubtitle = if (selectMode) {
         if (hasSelection) "$chosenCount of ${filtered.size}" else "Tap items to select"
@@ -338,88 +369,96 @@ internal fun FilmRollGrid(
             developingCount = developingCount,
             batchDone = batchDevelopDone,
             batchTotal = batchDevelopTotal,
-            clipCount = filtered.count { it.isClip },
+            clipCount = clipCount,
         )
     }
     val headerSubtitleIsLive = !selectMode && (batchDevelopTotal > 0 || developingCount > 0)
-
     val scheme = MaterialTheme.colorScheme
-    SilvrScreen(
-        containerColor = scheme.surface,
-        topBar = {
-            SilvrTopBar(
-                title = if (selectMode) {
-                    if (hasSelection) "$chosenCount selected" else "Select items"
-                } else {
-                    "Roll"
-                },
-                subtitle = headerSubtitle,
-                onBack = if (selectMode) onToggleSelectMode else onBackToPager,
-                backDescription = if (selectMode) "Stop selecting" else "Back",
-                backSymbol = if (selectMode) Symbol.Close else Symbol.ArrowBack,
-                containerColor = if (selectMode) scheme.surfaceContainer else scheme.surface,
-                subtitleColor = if (headerSubtitleIsLive) SilvrColors.live else scheme.onSurfaceVariant,
-            ) {
-                TextButton(
-                    onClick = onToggleSelectMode,
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = SilvrSize.TouchTarget)
-                        .semantics { contentDescription = if (selectMode) "Stop selecting" else "Select items" },
-                ) {
-                    Text(
-                        if (selectMode) "Done" else "Select",
-                        color = scheme.primary,
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
+    val filters = RollFilter.entries
+    val filterChecked = remember(filter) { filters.map { it == filter } }
+
+    val radialTarget = (radialMenu.sourceKey as? String)?.let { entryById[it] }
+    val radialItems = buildList {
+        if (radialTarget != null) {
+            add(
+                GlassRadialMenuItem(
+                    icon = painterResource(Symbol.Check.res),
+                    label = "Select",
+                    onClick = { onStartSelectWith(radialTarget) },
+                ),
+            )
+            onQuickFavorite?.let { fav ->
+                add(
+                    GlassRadialMenuItem(
+                        icon = painterResource(if (radialTarget.info.favorite) Symbol.Favorite.filled else Symbol.Favorite.res),
+                        label = if (radialTarget.info.favorite) "Remove from favourites" else "Add to favourites",
+                        onClick = { fav(radialTarget) },
+                    ),
+                )
             }
-        },
-    ) { innerPadding ->
-        Column(
+            if (!radialTarget.isClip && onQuickEdit != null) {
+                add(
+                    GlassRadialMenuItem(
+                        icon = painterResource(Symbol.Edit.res),
+                        label = "Edit photo",
+                        onClick = { onQuickEdit(radialTarget) },
+                    ),
+                )
+            } else if (radialTarget.isClip && isEntryFailed(radialTarget.info)) {
+                add(
+                    GlassRadialMenuItem(
+                        icon = painterResource(Symbol.Reset.res),
+                        label = "Retry develop",
+                        onClick = { onRetryClip(radialTarget) },
+                    ),
+                )
+            }
+            if (radialTarget.info.developed != null && onQuickShare != null) {
+                add(
+                    GlassRadialMenuItem(
+                        icon = painterResource(Symbol.Share.res),
+                        label = if (radialTarget.isClip) "Share clip" else "Share photo",
+                        onClick = { onQuickShare(radialTarget) },
+                    ),
+                )
+            }
+            onQuickDelete?.let { del ->
+                add(
+                    GlassRadialMenuItem(
+                        icon = painterResource(Symbol.Delete.res),
+                        label = if (radialTarget.isClip) "Delete clip" else "Delete photo",
+                        destructive = true,
+                        onClick = { del(radialTarget) },
+                    ),
+                )
+            }
+        }
+    }
+
+    // Neutral Matte Rule: strictly achromatic #0E0E0E ground behind all roll tiles and day headers.
+    GlassScope(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SilvrColors.photoMatte),
+        appearance = SilvrGlass.StillAppearance,
+    ) {
+        Box(
             Modifier
                 .fillMaxSize()
-                .padding(top = innerPadding.calculateTopPadding()),
+                .onGloballyPositioned { rootCoords = it },
         ) {
-            // Dynamic tonal filter header above the neutral photo matte (5-chip scrollable bar).
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(scheme.surface)
-                    .padding(start = Space.x4, end = Space.x4, top = Space.x1, bottom = Space.x3),
-                verticalArrangement = Arrangement.spacedBy(Space.x2),
-            ) {
-                ChipChoice(
-                    options = RollFilter.entries,
-                    selected = filter,
-                    label = ::rollFilterLabel,
-                    onSelect = onFilter,
-                    description = "Filter roll",
-                    optionDescription = ::rollFilterDescription,
-                )
-                if (filter == RollFilter.Film && distinctFilms.isNotEmpty()) {
-                    ChipChoice(
-                        options = listOf<String?>(null) + distinctFilms,
-                        selected = filmFilterId,
-                        label = { it?.let(::filmWord) ?: "Any" },
-                        onSelect = { fid -> if (fid == null) filmFilterId?.let(onFilmFilter) else onFilmFilter(fid) },
-                        description = "Film stock",
-                    )
-                }
+            val topHeaderClearance = if (filter == RollFilter.Film && distinctFilms.isNotEmpty()) {
+                SilvrSize.GlassTopClearance + SilvrSize.TopBar + Space.x12
+            } else {
+                SilvrSize.GlassTopClearance + SilvrSize.ButtonHeight + Space.x4
             }
 
-            // Neutral Matte Rule: the photo and clip grid and its day headers sit on achromatic #0E0E0E.
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .background(SilvrColors.photoMatte)
-                    .onGloballyPositioned { rootCoords = it },
-            ) {
-                AnimatedContent(
-                    targetState = filtered.isEmpty(),
-                    transitionSpec = { fadeIn(fadeSpec) togetherWith fadeOut(fadeSpec) },
-                    label = "rollGridEmpty",
-                ) { empty ->
+            AnimatedContent(
+                targetState = filtered.isEmpty(),
+                transitionSpec = { fadeIn(fadeSpec) togetherWith fadeOut(fadeSpec) },
+                label = "rollGridEmpty",
+                modifier = Modifier.fillMaxSize(),
+            ) { empty ->
                 if (empty) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
@@ -439,16 +478,18 @@ internal fun FilmRollGrid(
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top)),
                         contentPadding = PaddingValues(
                             start = Space.x1,
                             end = Space.x1,
-                            top = Space.x2,
-                            bottom = innerPadding.calculateBottomPadding() + when {
+                            top = topHeaderClearance,
+                            bottom = when {
                                 selectMode && hasSelection && selection.clipSkipNote != null ->
-                                    SilvrSize.FloatingToolbarClearance + Space.x12
-                                selectMode && hasSelection -> SilvrSize.FloatingToolbarClearance
-                                else -> Space.x6
+                                    SilvrSize.FloatingToolbarClearance + Space.x16
+                                selectMode && hasSelection -> SilvrSize.FloatingToolbarClearance + Space.x8
+                                else -> Space.x12
                             },
                         ),
                         horizontalArrangement = Arrangement.spacedBy(Space.x1),
@@ -457,7 +498,7 @@ internal fun FilmRollGrid(
                         grouped.forEach { (dayKey, dayEntries) ->
                             val dayLabel = formatDay(dayEntries.first().info.takenAt)
                             item(key = "header_$dayKey", span = { GridItemSpan(maxLineSpan) }) {
-                                val allDaySelected = dayEntries.all { selectedIds[it.shot.id] == true }
+                                val allDaySelected = dayEntries.all { it.shot.id in selectedSnapshot }
                                 val dayHasPhotos = dayEntries.any { !it.isClip }
                                 Row(
                                     Modifier
@@ -494,7 +535,7 @@ internal fun FilmRollGrid(
                                     } else if (selectMode) {
                                         TextButton(
                                             onClick = { onToggleDay(dayEntries) },
-                                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                                            colors = ButtonDefaults.textButtonColors(contentColor = scheme.primary),
                                             modifier = Modifier
                                                 .defaultMinSize(minHeight = SilvrSize.TouchTarget)
                                                 .semantics {
@@ -507,9 +548,15 @@ internal fun FilmRollGrid(
                                 }
                             }
                             items(dayEntries, key = { it.shot.id }) { entry ->
+                                val filmDisp = filmDisplayMap[entry.filmId] ?: RollFilmDisplay(entry.filmId.take(4), entry.filmId)
                                 Box(
                                     Modifier
                                         .animateItem()
+                                        .glassRadialMenuSource(
+                                            state = radialMenu,
+                                            key = entry.shot.id,
+                                            enabled = !selectMode,
+                                        )
                                         .onGloballyPositioned { coords ->
                                             val root = rootCoords
                                             if (root != null && root.isAttached && coords.isAttached && root.size.width > 0 && root.size.height > 0) {
@@ -524,11 +571,11 @@ internal fun FilmRollGrid(
                                     RollTile(
                                         entry = entry,
                                         revision = revisions[entry.shot.id] ?: 0,
-                                        code = theme(entry.filmId).code,
-                                        film = filmWord(entry.filmId),
+                                        code = filmDisp.code,
+                                        film = filmDisp.word,
                                         clipState = if (entry.isClip) clipTileState(entry.shot.id, entry.info, clipProgress) else null,
                                         selectMode = selectMode,
-                                        picked = selectedIds[entry.shot.id] == true,
+                                        picked = entry.shot.id in selectedSnapshot,
                                         onClick = {
                                             if (selectMode) {
                                                 onToggleSelect(entry)
@@ -536,62 +583,227 @@ internal fun FilmRollGrid(
                                                 onOpenEntry(entry, tileOrigins[entry.shot.id] ?: TransformOrigin.Center)
                                             }
                                         },
-                                        onLongClick = { if (!selectMode) onStartSelectWith(entry) },
+                                        onStartSelect = { onStartSelectWith(entry) },
                                         onRetryClip = { onRetryClip(entry) },
+                                        onQuickFavorite = onQuickFavorite?.let { fn -> { fn(entry) } },
+                                        onQuickEdit = if (!entry.isClip) onQuickEdit?.let { fn -> { fn(entry) } } else null,
+                                        onQuickShare = if (entry.info.developed != null) onQuickShare?.let { fn -> { fn(entry) } } else null,
+                                        onQuickDelete = onQuickDelete?.let { fn -> { fn(entry) } },
                                     )
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            // Floating optical-glass header & filter strip over the scrolling photo grid.
+            Column(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(
+                        WindowInsets.statusBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    )
+                    .padding(horizontal = Space.x4, vertical = Space.x2),
+                verticalArrangement = Arrangement.spacedBy(Space.x2),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.x2),
+                ) {
+                    GlassTopIconButton(
+                        symbol = if (selectMode) Symbol.Close else Symbol.ArrowBack,
+                        description = if (selectMode) "Stop selecting" else "Back",
+                        onClick = if (selectMode) onToggleSelectMode else onBackToPager,
+                        neutralMatte = true,
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = SilvrSize.ButtonHeightSmall)
+                            .adaptiveGlass(
+                                cornerRadius = SilvrGlass.CornerFull,
+                                tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                                appearance = SilvrGlass.StillAppearance,
+                            )
+                            .padding(horizontal = Space.x4, vertical = Space.x1),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                if (selectMode) {
+                                    if (hasSelection) "$chosenCount selected" else "Select items"
+                                } else {
+                                    "Roll"
+                                },
+                                color = SilvrColors.onPhotoMatte,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                headerSubtitle,
+                                color = if (headerSubtitleIsLive) SilvrColors.live else SilvrColors.onPhotoMatteVariant,
+                                style = Silvr.tabular.small,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .heightIn(min = SilvrSize.TouchTarget)
+                            .clickable(
+                                role = Role.Button,
+                                onClick = onToggleSelectMode,
+                            )
+                            .semantics { contentDescription = if (selectMode) "Stop selecting" else "Select items" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier
+                                .heightIn(min = SilvrSize.ButtonHeightSmall)
+                                .adaptiveGlass(
+                                    cornerRadius = SilvrGlass.CornerFull,
+                                    tint = (if (selectMode) scheme.primary else SilvrColors.photoMatteGlass).copy(
+                                        alpha = if (selectMode) SilvrGlass.TintAlphaActive else SilvrGlass.TintAlphaPhoto,
+                                    ),
+                                    appearance = SilvrGlass.StillAppearance,
+                                )
+                                .padding(horizontal = Space.x4, vertical = Space.x2),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (selectMode) "Done" else "Select",
+                                color = if (selectMode) scheme.onPrimary else scheme.primary,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
 
-                // Floating selection toolbar (plan, "Roll grid"): Apply look, Contact sheet, Favourite, Delete.
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = selectMode && hasSelection,
-                    enter = silvrToolbarEnter(reducedMotion),
-                    exit = silvrToolbarExit(reducedMotion),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = Space.x4),
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(Space.x2),
-                    ) {
-                        selection.clipSkipNote?.let { note ->
-                            StatusPill(text = note, tone = StatusTone.Neutral)
-                        }
-                        SilvrFloatingToolbar(
-                            items = listOf(
-                                ToolbarItem(
-                                    symbol = Symbol.Style,
-                                    label = "Apply look",
-                                    onClick = onBatchApplyLook,
-                                    enabled = selection.canApplyLook,
-                                ),
-                                ToolbarItem(
-                                    symbol = Symbol.Frame,
-                                    label = "Contact sheet",
-                                    onClick = onBatchContactSheet,
-                                    enabled = selection.canContactSheet,
-                                ),
-                                ToolbarItem(
-                                    symbol = Symbol.Favorite,
-                                    label = if (selection.allFavorite) "Remove from favourites" else "Add to favourites",
-                                    onClick = onBatchFavorite,
-                                    active = selection.allFavorite,
-                                ),
-                                ToolbarItem(
-                                    symbol = Symbol.Delete,
-                                    label = "Delete selected",
-                                    onClick = { confirmDelete = true },
-                                    destructive = true,
-                                ),
-                            ),
-                        )
+                GlassButtonGroup(
+                    checked = filterChecked,
+                    onCheckedChange = { index, _ ->
+                        haptics?.selection()
+                        onFilter(filters[index])
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    size = GlassButtonSize.Small,
+                    role = Role.RadioButton,
+                    colors = GlassButtonGroupDefaults.darkGlassColors().copy(
+                        containerColor = SilvrColors.photoMatteGlass,
+                        contentColor = SilvrColors.onPhotoMatte,
+                        checkedContainerColor = scheme.primary,
+                        checkedContentColor = scheme.onPrimary,
+                    ),
+                    appearance = SilvrGlass.StillAppearance,
+                    tintAlpha = SilvrGlass.TintAlphaPhoto,
+                    itemDescription = { index -> rollFilterDescription(filters[index]) },
+                ) { index ->
+                    Text(
+                        rollFilterLabel(filters[index]),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
+
+                if (filter == RollFilter.Film && distinctFilms.isNotEmpty()) {
+                    ChipChoice(
+                        options = listOf<String?>(null) + distinctFilms,
+                        selected = filmFilterId,
+                        label = { fid -> fid?.let { filmDisplayMap[it]?.word ?: it } ?: "Any" },
+                        onSelect = { fid -> if (fid == null) filmFilterId?.let(onFilmFilter) else onFilmFilter(fid) },
+                        description = "Film stock",
+                    )
+                }
+            }
+
+            // Long-press GlassRadialMenu overlay: lifts the pressed photo over a scrim and fans
+            // refractive glass quick-action beads around the finger.
+            GlassRadialMenu(
+                state = radialMenu,
+                items = radialItems,
+                colors = GlassRadialMenuDefaults.colors(
+                    containerColor = SilvrColors.photoMatteGlass,
+                    contentColor = SilvrColors.onPhotoMatte,
+                    selectedContainerColor = scheme.primary,
+                    selectedContentColor = scheme.onPrimary,
+                    destructiveContainerColor = SilvrColors.errorContainer,
+                    destructiveContentColor = SilvrColors.onErrorContainer,
+                ),
+            ) { key ->
+                val liftedEntry = entryById[key as? String]
+                if (liftedEntry != null) {
+                    val disp = filmDisplayMap[liftedEntry.filmId] ?: RollFilmDisplay(liftedEntry.filmId.take(4), liftedEntry.filmId)
+                    RollTile(
+                        entry = liftedEntry,
+                        revision = revisions[liftedEntry.shot.id] ?: 0,
+                        code = disp.code,
+                        film = disp.word,
+                        clipState = if (liftedEntry.isClip) clipTileState(liftedEntry.shot.id, liftedEntry.info, clipProgress) else null,
+                        selectMode = false,
+                        picked = false,
+                        onClick = {},
+                        onStartSelect = {},
+                        onRetryClip = {},
+                    )
+                }
+            }
+
+            // MaterialGlass floating selection toolbar: slides out if the radial menu opens.
+            GlassReveal(
+                visible = selectMode && hasSelection,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .offset {
+                        val p = radialMenu.progress.value.coerceAtLeast(0f)
+                        IntOffset(0, (p * SilvrSize.GlassToolbarExit.toPx()).roundToInt())
                     }
+                    .navigationBarsPadding()
+                    .padding(bottom = Space.x4),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.x2),
+                ) {
+                    selection.clipSkipNote?.let { note ->
+                        StatusPill(text = note, tone = StatusTone.Neutral, neutralMatte = true)
+                    }
+                    SilvrFloatingToolbar(
+                        neutralMatte = true,
+                        items = listOf(
+                            ToolbarItem(
+                                symbol = Symbol.Style,
+                                label = "Apply look",
+                                onClick = onBatchApplyLook,
+                                enabled = selection.canApplyLook,
+                            ),
+                            ToolbarItem(
+                                symbol = Symbol.Frame,
+                                label = "Contact sheet",
+                                onClick = onBatchContactSheet,
+                                enabled = selection.canContactSheet,
+                            ),
+                            ToolbarItem(
+                                symbol = Symbol.Favorite,
+                                label = if (selection.allFavorite) "Remove from favourites" else "Add to favourites",
+                                onClick = onBatchFavorite,
+                                active = selection.allFavorite,
+                            ),
+                            ToolbarItem(
+                                symbol = Symbol.Delete,
+                                label = "Delete selected",
+                                onClick = { confirmDelete = true },
+                                destructive = true,
+                            ),
+                        ),
+                    )
                 }
             }
         }
@@ -614,7 +826,6 @@ internal fun FilmRollGrid(
 }
 
 /** One photo or clip tile on the neutral matte: corner tags, wavy develop ring, and selection state. */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RollTile(
     entry: RollEntry,
@@ -625,8 +836,12 @@ private fun RollTile(
     selectMode: Boolean,
     picked: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onStartSelect: () -> Unit,
     onRetryClip: () -> Unit,
+    onQuickFavorite: (() -> Unit)? = null,
+    onQuickEdit: (() -> Unit)? = null,
+    onQuickShare: (() -> Unit)? = null,
+    onQuickDelete: (() -> Unit)? = null,
 ) {
     val developing = if (clipState != null) clipState.status == ClipStatus.Developing else isEntryDeveloping(entry.info)
     val failed = if (clipState != null) clipState.status == ClipStatus.Failed else isEntryFailed(entry.info)
@@ -657,22 +872,55 @@ private fun RollTile(
                 },
             ),
     ) {
+        // Touch long-press is owned exclusively by parent glassRadialMenuSource when !selectMode so
+        // it never races with combinedClickable; TalkBack receives all quick actions via customActions.
         Box(
             Modifier
                 .fillMaxSize()
-                .combinedClickable(
+                .clickable(
                     role = if (selectMode) Role.Checkbox else Role.Button,
                     onClickLabel = if (selectMode) null else "Open",
-                    onLongClickLabel = if (selectMode) null else "Select",
                     onClick = onClick,
-                    onLongClick = onLongClick,
                 )
                 .clearAndSetSemantics {
                     contentDescription = described
-                    if (selectMode) selected = picked
+                    if (selectMode) {
+                        selected = picked
+                    } else {
+                        val a11yActions = buildList {
+                            add(CustomAccessibilityAction("Select") { onStartSelect(); true })
+                            onQuickFavorite?.let { fn ->
+                                add(
+                                    CustomAccessibilityAction(
+                                        if (entry.info.favorite) "Remove from favourites" else "Add to favourites",
+                                    ) { fn(); true },
+                                )
+                            }
+                            onQuickEdit?.let { fn ->
+                                add(CustomAccessibilityAction("Edit photo") { fn(); true })
+                            }
+                            onQuickShare?.let { fn ->
+                                add(
+                                    CustomAccessibilityAction(
+                                        if (entry.isClip) "Share clip" else "Share photo",
+                                    ) { fn(); true },
+                                )
+                            }
+                            onQuickDelete?.let { fn ->
+                                add(
+                                    CustomAccessibilityAction(
+                                        if (entry.isClip) "Delete clip" else "Delete photo",
+                                    ) { fn(); true },
+                                )
+                            }
+                        }
+                        if (a11yActions.isNotEmpty()) {
+                            customActions = a11yActions
+                        }
+                    }
                 },
         ) {
-            Thumb(entry.shot, revision, Modifier.fillMaxSize())
+            Thumb(entry.shot, revision, Modifier.fillMaxSize(), modifiedAt = entry.modifiedAt)
 
             if (clipState != null) {
                 when (clipState.status) {

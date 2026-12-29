@@ -1,11 +1,5 @@
 package app.silvr.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -21,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -59,6 +52,7 @@ import app.silvr.film.FilmFormat
 import app.silvr.film.VideoAspect
 import app.silvr.gl.LumaMeterMode
 import app.silvr.gl.LumaStats
+import app.silvr.glass.adaptiveGlass
 import app.silvr.settings.SilvrSettings
 import app.silvr.ui.expressive.CountdownBadge
 import app.silvr.ui.expressive.ExposureScale
@@ -664,36 +658,24 @@ internal fun CameraViewfinder(
             if (cam.front) ExposureRing(focusAt) else AfBrackets(focusAt)
         }
 
-        // Live histogram, top-start under the floating controls (never masked by advice or alerts).
-        val stats = lumaStatsState.value
-        if (settings.lumaMeter.showGraph && stats != null && countdownSeconds == 0) {
-            Surface(
-                Modifier.align(Alignment.TopStart).padding(start = Space.x4, top = topClearance),
-                shape = SilvrShape.Medium,
-                color = Silvr.overlay,
-            ) {
-                SilvrHistogramSpark(
-                    stats.bins,
-                    Modifier.padding(horizontal = Space.x2, vertical = Space.x1).size(SilvrSize.HistogramWidth, SilvrSize.HistogramHeight),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
-                    trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f),
-                )
-            }
+        // Live histogram isolated into its own composable so histogram updates never recompose
+        // CameraViewfinder (pointerInput, ThirdsGrid, AfBrackets, ZoomStops, alerts).
+        if (settings.lumaMeter.showGraph && countdownSeconds == 0) {
+            LiveHistogramOverlay(
+                lumaStatsState = lumaStatsState,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = Space.x4, top = topClearance),
+            )
         }
 
-        // Transient gesture feedback (zoom, EV, AF) under the floating controls. The burst's
-        // "Hold still" lives in the controls' mode pill.
-        val reducedMotion = rememberReducedMotion()
-        val pillFade = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
-        val pillScale = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastSpatialSpec()
+        // Transient gesture feedback (zoom, EV, AF) under the floating controls.
         var lastGestureFeedback by remember { mutableStateOf("") }
         if (gestureFeedback != null) lastGestureFeedback = gestureFeedback
         val showEvScale = evScaleVisible && canFitExposureScale && cam.evMax > cam.evMin + 0.01f
-        AnimatedVisibility(
+        app.silvr.ui.expressive.GlassReveal(
             visible = !bursting && countdownSeconds == 0 && gestureFeedback != null && !showEvScale,
             modifier = Modifier.align(Alignment.TopCenter).padding(top = topClearance),
-            enter = if (reducedMotion) fadeIn(pillFade) else fadeIn(pillFade) + scaleIn(pillScale, initialScale = 0.92f),
-            exit = if (reducedMotion) fadeOut(pillFade) else fadeOut(pillFade) + scaleOut(pillScale, targetScale = 0.92f),
         ) {
             StatusPill(
                 gestureFeedback ?: lastGestureFeedback,
@@ -701,29 +683,25 @@ internal fun CameraViewfinder(
             )
         }
 
-        // The exposure scale at the end edge while dragging for exposure (docs/plan-ui-rebuild-m3-expressive.md).
-        AnimatedVisibility(
+        // Optical-glass exposure scale at the end edge while dragging for exposure.
+        app.silvr.ui.expressive.GlassReveal(
             visible = showEvScale,
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = Space.x3),
-            enter = fadeIn(pillFade),
-            exit = fadeOut(pillFade),
         ) {
             ExposureScale(ev = cam.ev, min = cam.evMin, max = cam.evMax)
         }
 
-        // The countdown numeral in its cookie.
+        // The countdown numeral in its optical-glass badge.
         var lastCountdown by remember { mutableIntStateOf(0) }
         if (countdownSeconds > 0) lastCountdown = countdownSeconds
-        AnimatedVisibility(
+        app.silvr.ui.expressive.GlassReveal(
             visible = countdownSeconds > 0,
             modifier = Modifier.align(Alignment.Center),
-            enter = if (reducedMotion) fadeIn(pillFade) else scaleIn(pillScale, initialScale = 0.84f) + fadeIn(pillFade),
-            exit = if (reducedMotion) fadeOut(pillFade) else scaleOut(pillScale, targetScale = 0.84f) + fadeOut(pillFade),
         ) {
             CountdownBadge(if (countdownSeconds > 0) countdownSeconds else lastCountdown)
         }
 
-        // Bottom-center viewfinder overlays: alert, advisor, or preview caption above Pixel Camera zoom bar
+        // Bottom-center viewfinder overlays: alert, advisor, or preview caption above glass zoom stops.
         val showAlert = alert != null && alert.kind != CameraAlertKind.Countdown && alert.kind != CameraAlertKind.Bursting
         val showAdvice = alert == null && adviceText != null && countdownSeconds == 0 && !bursting
         val showCaption = !showAlert && !showAdvice && caption != null && countdownSeconds == 0 && !bursting
@@ -741,37 +719,21 @@ internal fun CameraViewfinder(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(Space.x2),
         ) {
-            AnimatedVisibility(
-                visible = showAlert,
-                enter = if (reducedMotion) fadeIn(pillFade) else fadeIn(pillFade) + scaleIn(pillScale, initialScale = 0.92f),
-                exit = if (reducedMotion) fadeOut(pillFade) else fadeOut(pillFade) + scaleOut(pillScale, targetScale = 0.92f),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = showAlert) {
                 val activeAlert = if (showAlert) alert else lastAlert
                 if (activeAlert != null) CameraAlertPill(activeAlert, onAlertAction)
             }
-            AnimatedVisibility(
-                visible = showAdvice,
-                enter = if (reducedMotion) fadeIn(pillFade) else fadeIn(pillFade) + scaleIn(pillScale, initialScale = 0.92f),
-                exit = if (reducedMotion) fadeOut(pillFade) else fadeOut(pillFade) + scaleOut(pillScale, targetScale = 0.92f),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = showAdvice) {
                 CameraAdvisorPill(adviceText ?: lastAdvice, onOpenFilm, onDismissAdvice)
             }
-            AnimatedVisibility(
-                visible = showCaption,
-                enter = if (reducedMotion) fadeIn(pillFade) else fadeIn(pillFade) + scaleIn(pillScale, initialScale = 0.92f),
-                exit = if (reducedMotion) fadeOut(pillFade) else fadeOut(pillFade) + scaleOut(pillScale, targetScale = 0.92f),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = showCaption) {
                 StatusPill(
                     caption ?: lastCaption,
                     tone = StatusTone.Neutral,
                 )
             }
 
-            AnimatedVisibility(
-                visible = showZoom && stops.size > 1 && countdownSeconds == 0,
-                enter = fadeIn(pillFade),
-                exit = fadeOut(pillFade),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = showZoom && stops.size > 1 && countdownSeconds == 0) {
                 ZoomStops(
                     labels = zoomStopLabels(stops, displayZoom),
                     active = activeZoomStopIndex(displayZoom, stops),
@@ -782,6 +744,29 @@ internal fun CameraViewfinder(
         }
 
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = blinkAlpha() }.background(Color.Black))
+    }
+}
+
+@Composable
+private fun LiveHistogramOverlay(
+    lumaStatsState: State<LumaStats?>,
+    modifier: Modifier = Modifier,
+) {
+    val stats = lumaStatsState.value ?: return
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier.adaptiveGlass(
+            cornerRadius = SilvrGlass.CornerChip,
+            tint = scheme.surfaceContainerHigh.copy(alpha = SilvrGlass.TintAlphaViewfinder),
+            appearance = SilvrGlass.LiveAppearance,
+        ),
+    ) {
+        SilvrHistogramSpark(
+            stats.bins,
+            Modifier.padding(horizontal = Space.x2, vertical = Space.x1).size(SilvrSize.HistogramWidth, SilvrSize.HistogramHeight),
+            color = scheme.onSurface.copy(alpha = 0.82f),
+            trackColor = scheme.onSurface.copy(alpha = 0.16f),
+        )
     }
 }
 

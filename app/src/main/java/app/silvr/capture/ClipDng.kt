@@ -1,6 +1,9 @@
 package app.silvr.capture
 
 import app.silvr.camera.RawClip
+import app.silvr.film.DngColor
+import app.silvr.film.DngFacts
+import app.silvr.film.IlluminantCalibration
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.TreeMap
@@ -27,7 +30,17 @@ internal object ClipDng {
 
     private class Entry(val type: Int, val count: Int, val bytes: ByteArray)
 
-    fun write(h: RawClip.Header, meta: RawClip.FrameMeta?, mosaic: ShortArray): ByteArray {
+    class Written(val bytes: ByteArray, val facts: DngFacts)
+
+    fun write(h: RawClip.Header, meta: RawClip.FrameMeta?, mosaic: ShortArray): ByteArray =
+        writeWithFacts(h, meta, mosaic).bytes
+
+    /**
+     * Writes the DNG bytes and builds the matching [DngFacts] in memory (using the exact
+     * microRational-rounded `AsShotNeutral` and rational color matrices written into the DNG),
+     * avoiding a second disk open + TIFF parse per clip frame.
+     */
+    fun writeWithFacts(h: RawClip.Header, meta: RawClip.FrameMeta?, mosaic: ShortArray): Written {
         require(mosaic.size == h.width * h.height)
         val pattern = CFA_PATTERNS[h.cfa] ?: error("unknown CFA arrangement ${h.cfa}")
         val c = h.colour
@@ -71,8 +84,30 @@ internal object ClipDng {
             val blob = gainMapOpcodes(meta, h.width, h.height, pattern)
             e[51009] = Entry(7, blob.size, blob)
         }
-        val strip = ByteBuffer.allocate(2 * mosaic.size).order(ByteOrder.LITTLE_ENDIAN).also { b -> mosaic.forEach { b.putShort(it) } }.array()
-        return tiff(e, h.width, h.height, strip)
+        val bytes = tiff(e, h.width, h.height, mosaic)
+        val facts = buildFacts(h, neutral, e.containsKey(50721), e.containsKey(50722))
+        return Written(bytes, facts)
+    }
+
+    private fun buildFacts(h: RawClip.Header, neutral: List<Double>, hasCm1: Boolean, hasCm2: Boolean): DngFacts {
+        val c = h.colour
+        // Match microRational's exact quantized value and ExifOrient.readRationalArray's Double division.
+        val qNeutral = FloatArray(3) { i ->
+            val num = floor(neutral[i] * 1_000_000 + 0.5).toLong().toInt().toLong() and 0xFFFF_FFFFL
+            (num.toDouble() / 1_000_000.0).toFloat()
+        }
+        val k1 = if (hasCm1 && c.illuminant1 != 0) IlluminantCalibration.kelvinForIlluminantCode(c.illuminant1) else null
+        val k2 = if (hasCm2 && c.illuminant2 != 0) IlluminantCalibration.kelvinForIlluminantCode(c.illuminant2) else null
+        val color = if (qNeutral[0] > 1e-4f && qNeutral[1] > 1e-4f && qNeutral[2] > 1e-4f &&
+            hasCm1 && hasCm2 && k1 != null && k2 != null
+        ) {
+            val m1 = FloatArray(9) { i -> (c.colorMatrix1[2 * i].toDouble() / c.colorMatrix1[2 * i + 1].toDouble()).toFloat() }
+            val m2 = FloatArray(9) { i -> (c.colorMatrix2[2 * i].toDouble() / c.colorMatrix2[2 * i + 1].toDouble()).toFloat() }
+            DngColor(qNeutral, IlluminantCalibration.ordered(k1, m1, k2, m2))
+        } else {
+            null
+        }
+        return DngFacts(color, max(h.width, h.height))
     }
 
     /**
@@ -117,12 +152,13 @@ internal object ClipDng {
     }
 
     /** The TIFF itself, laid out as `tools/make_burst_sample.py`'s `write_dng` does. */
-    private fun tiff(given: TreeMap<Int, Entry>, width: Int, height: Int, strip: ByteArray): ByteArray {
+    private fun tiff(given: TreeMap<Int, Entry>, width: Int, height: Int, mosaic: ShortArray): ByteArray {
+        val stripBytes = 2 * mosaic.size
         val e = TreeMap(given)
         e[256] = long(width)
         e[257] = long(height)
         e[278] = long(height)
-        e[279] = long(strip.size)
+        e[279] = long(stripBytes)
         e[273] = long(0) // set below
         val dataAt = 8 + 2 + 12 * e.size + 4
         val blobs = java.io.ByteArrayOutputStream()
@@ -138,13 +174,14 @@ internal object ClipDng {
         }
         if (blobs.size() % 2 != 0) blobs.write(0)
         val stripAt = dataAt + blobs.size()
-        val out = ByteBuffer.allocate(stripAt + strip.size).order(ByteOrder.LITTLE_ENDIAN)
+        val out = ByteBuffer.allocate(stripAt + stripBytes).order(ByteOrder.LITTLE_ENDIAN)
         out.put(byteArrayOf('I'.code.toByte(), 'I'.code.toByte(), 42, 0)).putInt(8).putShort(e.size.toShort())
         for ((tag, entry) in e) {
             out.putShort(tag.toShort()).putShort(entry.type.toShort()).putInt(entry.count)
             out.put(if (tag == 273) le(4) { putInt(stripAt) } else inline.getValue(tag))
         }
-        out.putInt(0).put(blobs.toByteArray()).put(strip)
+        out.putInt(0).put(blobs.toByteArray())
+        out.asShortBuffer().put(mosaic)
         return out.array()
     }
 

@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Matrix
@@ -47,12 +48,15 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.LocalHaptics
 import app.silvr.ui.Motion
 import app.silvr.ui.Silvr
 import app.silvr.ui.SilvrColors
+import app.silvr.ui.SilvrGlass
 import app.silvr.ui.SilvrShape
 import app.silvr.ui.SilvrSize
+import app.silvr.ui.Space
 import app.silvr.ui.Symbol
 import app.silvr.ui.rememberReducedMotion
 
@@ -141,17 +145,20 @@ internal class MorphShape(private val morph: Morph, private val progress: Float)
 }
 
 /**
- * The self-timer's countdown numeral over the viewfinder: rounded tabular figures in amber inside a
- * 9-sided cookie on the overlay colour (the same shape the shutter takes while exposing).
+ * The self-timer's countdown numeral over the viewfinder: rounded tabular figures in amber inside
+ * an optical-glass circular badge refracting the live viewfinder behind it.
  */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun CountdownBadge(seconds: Int, modifier: Modifier = Modifier) {
-    val shape = remember { MorphShape(Morph(MaterialShapes.Cookie9Sided, MaterialShapes.Cookie9Sided), 0f) }
+    val scheme = MaterialTheme.colorScheme
     Box(
         modifier
             .size(SilvrSize.CountdownBadge)
-            .background(Silvr.overlay, shape)
+            .adaptiveGlass(
+                cornerRadius = SilvrGlass.CornerFull,
+                tint = scheme.surfaceContainerHigh.copy(alpha = SilvrGlass.TintAlphaViewfinder),
+                appearance = SilvrGlass.LivePanelAppearance,
+            )
             .clearAndSetSemantics { contentDescription = "Self-timer, $seconds" },
         contentAlignment = Alignment.Center,
     ) {
@@ -186,29 +193,31 @@ fun HeroBadge(
 
 /**
  * The seat's MaterialShape, stretched to the seat's size: Cookie4Sided, chosen on the "Seat
- * candidates" preview (2026-12-01) as the closest to the reference's soft blob; Puffy read as a
- * busy flower when stretched.
+ * candidates" preview (2026-12-01) as the closest to the reference's soft blob.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal val SeatPolygon: RoundedPolygon get() = MaterialShapes.Cookie4Sided
 
-/** The seat under the shutter: a MaterialShape stretched wide in the dynamic container tone. */
+/** The seat under the shutter: a MaterialShape stretched wide with a subtle specular hairline rim. */
 @Composable
 fun ShutterSeat(modifier: Modifier = Modifier, polygon: RoundedPolygon = SeatPolygon) {
     val shape = remember(polygon) { MorphShape(Morph(polygon, polygon), 0f) }
+    val scheme = MaterialTheme.colorScheme
     Box(
         modifier
             .size(SilvrSize.SeatWidth, SilvrSize.SeatHeight)
-            .background(MaterialTheme.colorScheme.surfaceContainer, shape),
+            .background(scheme.surfaceContainer, shape)
+            .border(Space.Hairline, scheme.onSurface.copy(alpha = SilvrGlass.SpecularRimAlpha), shape),
     )
 }
 
 /**
- * Silvr's shutter: a cream ring and disc. The disc presses in on touch, blooms into a 9-sided
- * cookie while an HDR or Night burst exposes ("hold still"), and becomes an amber stop square while
- * a clip records or the self-timer counts down. In video, a ready shutter carries an amber record
- * dot. Under Remove animations the shapes change at once and nothing breathes.
+ * Silvr's shutter: an optical-glass backed cream ring and morphing disc. The disc presses in on
+ * touch, blooms into a 9-sided cookie while an HDR or Night burst exposes ("hold still"), and
+ * becomes an amber stop square while a clip records or the self-timer counts down. Drawn via
+ * `drawWithCache` with a pre-allocated [Path] and [Matrix] for zero per-frame morph allocations.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SilvrShutter(
     state: SilvrShutterState,
@@ -223,11 +232,12 @@ fun SilvrShutter(
     val pressed by source.collectIsPressedAsState()
     val motion = MaterialTheme.motionScheme
 
-    // Morph from the circle to the active (or last) non-circle form, so both entry and return animate cleanly.
     var away by remember { mutableStateOf(DiscForm.Cookie) }
     val activeAway = if (look.disc != DiscForm.Circle) look.disc else away
     LaunchedEffect(look.disc) { if (look.disc != DiscForm.Circle) away = look.disc }
     val morph = remember(activeAway) { Morph(DiscForm.Circle.polygon(), activeAway.polygon()) }
+    val morphPath = remember { Path() }
+    val morphMatrix = remember { Matrix() }
     val progress by animateFloatAsState(
         targetValue = if (look.disc == DiscForm.Circle) 0f else 1f,
         animationSpec = if (reducedMotion) snap() else motion.defaultSpatialSpec(),
@@ -287,7 +297,16 @@ fun SilvrShutter(
             Modifier
                 .size(SilvrSize.ShutterDisc)
                 .graphicsLayer { scaleX = scale; scaleY = scale }
-                .background(discColor, MorphShape(morph, progress)),
+                .drawWithCache {
+                    onDrawBehind {
+                        morphPath.rewind()
+                        morph.toPath(progress, morphPath)
+                        morphMatrix.reset()
+                        morphMatrix.scale(size.width, size.height)
+                        morphPath.transform(morphMatrix)
+                        drawPath(morphPath, color = discColor)
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
             if (look.recordDot) {

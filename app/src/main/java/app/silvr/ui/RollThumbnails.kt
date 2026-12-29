@@ -51,9 +51,9 @@ private val viewerThumbCache = object : android.util.LruCache<String, ImageBitma
 }
 
 @Composable
-internal fun Thumb(shot: Shot, revision: Int, modifier: Modifier) {
+internal fun Thumb(shot: Shot, revision: Int, modifier: Modifier, modifiedAt: Long? = null) {
     val context = LocalContext.current
-    val written = remember(shot.id, revision) { shot.modifiedAt }
+    val written = modifiedAt ?: remember(shot.id, revision) { shot.modifiedAt }
     val edited = shot.id in editedShots
     val cacheKey = "${shot.id}:$revision:$written:$edited"
     val bitmap by produceState<ImageBitmap?>(viewerThumbCache.get(cacheKey), cacheKey) {

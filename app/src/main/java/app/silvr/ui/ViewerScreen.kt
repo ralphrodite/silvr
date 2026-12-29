@@ -36,19 +36,22 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,9 +76,6 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import app.silvr.Services
 import app.silvr.SilvrApp
@@ -96,11 +96,8 @@ import app.silvr.ui.expressive.PredictiveBackScreen
 import app.silvr.ui.expressive.SilvrDialog
 import app.silvr.ui.expressive.SilvrFloatingToolbar
 import app.silvr.ui.expressive.SilvrHistogramSpark
-import app.silvr.ui.expressive.SilvrTopBar
 import app.silvr.ui.expressive.StatusPill
 import app.silvr.ui.expressive.ToolbarItem
-import app.silvr.ui.expressive.silvrToolbarEnter
-import app.silvr.ui.expressive.silvrToolbarExit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -441,7 +438,6 @@ private fun ViewerContent(
         animationSpec = dismissSpatialSpec,
         label = "viewerGridScale",
     )
-    val matteScrim = SilvrColors.photoMatte.copy(alpha = 0.78f)
     val toolbarSpec = viewerToolbarSpec(info, inGalleryTrash = inGalleryTrash, galleryMissing = galleryMissing)
 
     fun toolbarItemFor(action: ViewerAction): ToolbarItem = when (action) {
@@ -497,251 +493,264 @@ private fun ViewerContent(
     }
 
     Box(Modifier.fillMaxSize().background(SilvrColors.photoMatte)) {
-        HorizontalPager(
-            pager,
-            userScrollEnabled = !zoomed && !gridOpen && !clipPlayback.scrubbing,
-            key = { entries[it].shot.id },
-            flingBehavior = PagerDefaults.flingBehavior(
-                state = pager,
-                snapPositionalThreshold = 0.28f,
-                snapAnimationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
+        app.silvr.glass.GlassScope(
+            modifier = Modifier.fillMaxSize(),
+            appearance = if (entry.isClip) SilvrGlass.LiveAppearance else SilvrGlass.StillAppearance,
+        ) {
+            HorizontalPager(
+                pager,
+                userScrollEnabled = !zoomed && !gridOpen && !clipPlayback.scrubbing,
+                key = { entries[it].shot.id },
+                flingBehavior = PagerDefaults.flingBehavior(
+                    state = pager,
+                    snapPositionalThreshold = 0.28f,
+                    snapAnimationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
                 ),
-            ),
-            modifier = Modifier
-                .fillMaxSize()
-                .background(SilvrColors.photoMatte)
-                .pointerInput(zoomed, clipPlayback.scrubbing) {
-                    if (zoomed || clipPlayback.scrubbing) return@pointerInput
-                    val slop = viewConfiguration.touchSlop
-                    val dismissThresholdPx = (Space.x16 * 2).toPx()
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        if (pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > 0.01f) {
-                            return@awaitEachGesture
-                        }
-                        var totalDx = 0f
-                        var totalDy = 0f
-                        var dismissing = false
-                        val tracker = VelocityTracker()
-                        tracker.addPosition(down.uptimeMillis, down.position)
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val active = event.changes.firstOrNull { it.id == down.id }
-                            if (active == null || !active.pressed || event.changes.count { it.pressed } > 1) {
-                                if (dismissing) {
-                                    val vy = tracker.calculateVelocity().y
-                                    if (dragY > dismissThresholdPx || vy > 1200f) {
-                                        dragY = 0f
-                                        onBack()
-                                    } else {
-                                        scope.launch { Animatable(dragY).animateTo(0f, dismissSpatialSpec, vy) { dragY = value } }
-                                    }
-                                }
-                                break
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(SilvrColors.photoMatte)
+                    .pointerInput(zoomed, clipPlayback.scrubbing) {
+                        if (zoomed || clipPlayback.scrubbing) return@pointerInput
+                        val slop = viewConfiguration.touchSlop
+                        val dismissThresholdPx = (Space.x16 * 2).toPx()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > 0.01f) {
+                                return@awaitEachGesture
                             }
-                            val delta = active.position - active.previousPosition
-                            if (!dismissing) {
-                                if (active.isConsumed || pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > 0.01f) {
-                                    return@awaitEachGesture
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var dismissing = false
+                            val tracker = VelocityTracker()
+                            tracker.addPosition(down.uptimeMillis, down.position)
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val active = event.changes.firstOrNull { it.id == down.id }
+                                if (active == null || !active.pressed || event.changes.count { it.pressed } > 1) {
+                                    if (dismissing) {
+                                        val vy = tracker.calculateVelocity().y
+                                        if (dragY > dismissThresholdPx || vy > 1200f) {
+                                            dragY = 0f
+                                            onBack()
+                                        } else {
+                                            scope.launch { Animatable(dragY).animateTo(0f, dismissSpatialSpec, vy) { dragY = value } }
+                                        }
+                                    }
+                                    break
                                 }
-                                totalDx += delta.x
-                                totalDy += delta.y
-                                if (abs(totalDx) > slop || abs(totalDy) > slop) {
-                                    if (totalDy > slop && totalDy > abs(totalDx) * 1.5f) {
-                                        dismissing = true
-                                        dragY = (dragY + totalDy).coerceAtLeast(0f)
-                                        active.consume()
-                                        tracker.addPosition(active.uptimeMillis, active.position)
-                                    } else {
+                                val delta = active.position - active.previousPosition
+                                if (!dismissing) {
+                                    if (active.isConsumed || pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > 0.01f) {
                                         return@awaitEachGesture
                                     }
+                                    totalDx += delta.x
+                                    totalDy += delta.y
+                                    if (abs(totalDx) > slop || abs(totalDy) > slop) {
+                                        if (totalDy > slop && totalDy > abs(totalDx) * 1.5f) {
+                                            dismissing = true
+                                            dragY = (dragY + totalDy).coerceAtLeast(0f)
+                                            active.consume()
+                                            tracker.addPosition(active.uptimeMillis, active.position)
+                                        } else {
+                                            return@awaitEachGesture
+                                        }
+                                    }
+                                } else {
+                                    active.consume()
+                                    tracker.addPosition(active.uptimeMillis, active.position)
+                                    dragY = (dragY + delta.y).coerceAtLeast(0f)
                                 }
-                            } else {
-                                active.consume()
-                                tracker.addPosition(active.uptimeMillis, active.position)
-                                dragY = (dragY + delta.y).coerceAtLeast(0f)
                             }
                         }
                     }
+                    .graphicsLayer {
+                        val shrink = (1f - 0.16f * dismissFraction) * viewerGridScale
+                        scaleX = shrink
+                        scaleY = shrink
+                        translationY = dragY
+                        transformOrigin = if (gridOpen || viewerGridScale < 0.999f) gridOrigin else TransformOrigin.Center
+                    },
+            ) { page ->
+                val pageEntry = entries[page]
+                val pageRevision = revisions[pageEntry.shot.id] ?: 0
+                val pageClip = pageEntry.info.clip
+                if (pageClip != null) {
+                    ClipPage(
+                        shot = pageEntry.shot,
+                        info = pageEntry.info,
+                        clip = pageClip,
+                        revision = pageRevision,
+                        current = page == pager.settledPage && !gridOpen,
+                        queueProgress = clipProgress,
+                        muted = clipMuted,
+                        playback = clipPlayback,
+                        onTapNonPlaying = { chromeVisible = !chromeVisible },
+                        onTogglePlayAndChrome = {
+                            if (clipPlayback.playbackError) {
+                                chromeVisible = !chromeVisible
+                            } else if (clipPlayback.isPlaying) {
+                                clipPlayback.togglePlay()
+                                chromeVisible = true
+                            } else {
+                                clipPlayback.togglePlay()
+                                chromeVisible = false
+                            }
+                        },
+                        onPlaybackEnded = { chromeVisible = true },
+                        onPausedByLifecycle = { chromeVisible = true },
+                    )
+                } else {
+                    ShotPage(
+                        pageEntry.shot,
+                        pageEntry.info,
+                        pageRevision,
+                        current = page == pager.currentPage,
+                        onTap = { chromeVisible = !chromeVisible },
+                        onZoomed = { zoomed = it },
+                    )
                 }
-                .graphicsLayer {
-                    val shrink = (1f - 0.16f * dismissFraction) * viewerGridScale
-                    scaleX = shrink
-                    scaleY = shrink
-                    translationY = dragY
-                    transformOrigin = if (gridOpen || viewerGridScale < 0.999f) gridOrigin else TransformOrigin.Center
-                },
-        ) { page ->
-            val pageEntry = entries[page]
-            val pageRevision = revisions[pageEntry.shot.id] ?: 0
-            val pageClip = pageEntry.info.clip
-            if (pageClip != null) {
-                ClipPage(
-                    shot = pageEntry.shot,
-                    info = pageEntry.info,
-                    clip = pageClip,
-                    revision = pageRevision,
-                    current = page == pager.settledPage && !gridOpen,
-                    queueProgress = clipProgress,
-                    muted = clipMuted,
-                    playback = clipPlayback,
-                    onTapNonPlaying = { chromeVisible = !chromeVisible },
-                    onTogglePlayAndChrome = {
-                        if (clipPlayback.playbackError) {
-                            chromeVisible = !chromeVisible
-                        } else if (clipPlayback.isPlaying) {
-                            clipPlayback.togglePlay()
-                            chromeVisible = true
-                        } else {
-                            clipPlayback.togglePlay()
-                            chromeVisible = false
-                        }
-                    },
-                    onPlaybackEnded = { chromeVisible = true },
-                    onPausedByLifecycle = { chromeVisible = true },
-                )
-            } else {
-                ShotPage(
-                    pageEntry.shot,
-                    pageEntry.info,
-                    pageRevision,
-                    current = page == pager.currentPage,
-                    onTap = { chromeVisible = !chromeVisible },
-                    onZoomed = { zoomed = it },
-                )
             }
-        }
 
-        // Top bar on achromatic matte scrim: back, date/time, film/paper/mode, and roll grid button.
-        AnimatedVisibility(
-            visible = chromeVisible,
-            enter = fadeIn(chromeFade),
-            exit = fadeOut(chromeFade),
-            modifier = Modifier.align(Alignment.TopCenter),
-        ) {
-            SilvrTopBar(
-                title = viewerDateTime(info.takenAt),
-                subtitle = topSubtitle,
-                onBack = onBack,
-                backDescription = "Back to the camera",
-                containerColor = matteScrim,
-                contentColor = SilvrColors.onPhotoMatte,
-                subtitleColor = when {
-                    isFailed -> SilvrColors.error
-                    isDeveloping -> SilvrColors.live
-                    else -> SilvrColors.onPhotoMatteVariant
-                },
+            // Floating achromatic optical-glass top bar: Back, Date/Time + Film capsule, Roll Grid.
+            app.silvr.ui.expressive.GlassReveal(
+                visible = chromeVisible,
+                modifier = Modifier.align(Alignment.TopCenter),
             ) {
-                IconButton(
-                    onClick = {
-                        haptics?.tick()
-                        gridOrigin = TransformOrigin.Center
-                        gridRootedAtCamera = false
-                        gridOpen = true
-                    },
-                    modifier = Modifier.semantics { contentDescription = "Film roll grid" },
-                    shapes = IconButtonDefaults.shapes(
-                        shape = SilvrShape.Full,
-                        pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                    ),
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            androidx.compose.foundation.layout.WindowInsets.statusBars
+                                .union(androidx.compose.foundation.layout.WindowInsets.displayCutout)
+                                .only(androidx.compose.foundation.layout.WindowInsetsSides.Top + androidx.compose.foundation.layout.WindowInsetsSides.Horizontal),
+                        )
+                        .padding(horizontal = Space.x4, vertical = Space.x2),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.x2),
                 ) {
-                    Icon(
-                        painterResource(Symbol.GridView.res),
-                        contentDescription = null,
-                        tint = SilvrColors.onPhotoMatte,
+                    app.silvr.ui.expressive.GlassTopIconButton(
+                        symbol = Symbol.ArrowBack,
+                        description = "Back to the camera",
+                        onClick = onBack,
+                        neutralMatte = true,
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .glass(
+                                cornerRadius = SilvrGlass.CornerFull,
+                                tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                                appearance = if (entry.isClip) SilvrGlass.LiveAppearance else SilvrGlass.StillAppearance,
+                            )
+                            .padding(horizontal = Space.x4, vertical = Space.x1),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                viewerDateTime(info.takenAt),
+                                color = SilvrColors.onPhotoMatte,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                topSubtitle,
+                                color = when {
+                                    isFailed -> SilvrColors.error
+                                    isDeveloping -> SilvrColors.live
+                                    else -> SilvrColors.onPhotoMatteVariant
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    app.silvr.ui.expressive.GlassTopIconButton(
+                        symbol = Symbol.GridView,
+                        description = "Film roll grid",
+                        onClick = {
+                            haptics?.tick()
+                            gridOrigin = TransformOrigin.Center
+                            gridRootedAtCamera = false
+                            gridOpen = true
+                        },
+                        neutralMatte = true,
+                    )
+                }
+            }
+
+            // Bottom floating optical-glass HUD: EXIF/histogram (photo) or GlassMediaControls transport (clip) + toolbar.
+            app.silvr.ui.expressive.GlassReveal(
+                visible = chromeVisible,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = Space.x4, vertical = Space.x3),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.x3),
+                ) {
+                    tickerMessage?.let { msg ->
+                        StatusPill(text = msg, tone = app.silvr.ui.expressive.StatusTone.Neutral, announce = true, neutralMatte = true)
+                    }
+                    if (currentClipState != null) {
+                        if (currentClipState.status == ClipStatus.Developed) {
+                            BoundClipTransportBar(
+                                playback = clipPlayback,
+                                shotId = shot.id,
+                                fallbackDurationMs = info.clip?.lengthMs ?: 0L,
+                                muted = clipMuted,
+                                onToggleMute = { clipMuted = !clipMuted },
+                            )
+                        }
+                    } else {
+                        Box(
+                            Modifier.glass(
+                                cornerRadius = SilvrGlass.CornerFull,
+                                tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                                appearance = SilvrGlass.StillAppearance,
+                            ),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = Space.x4, vertical = Space.x2),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Space.x3),
+                            ) {
+                                Text(
+                                    viewerExifSummary(photoFacts?.exposureNs, photoFacts?.iso, optics),
+                                    color = SilvrColors.onPhotoMatteVariant,
+                                    style = Silvr.tabular.small,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                photoFacts?.histogram?.let { bins ->
+                                    SilvrHistogramSpark(
+                                        bins = resampleBins(bins, 24),
+                                        modifier = Modifier.size(SilvrSize.HistogramWidth, SilvrSize.HistogramHeight),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    SilvrFloatingToolbar(
+                        items = toolbarSpec.items.map(::toolbarItemFor),
+                        primary = toolbarSpec.primary?.let(::toolbarItemFor),
+                        neutralMatte = true,
                     )
                 }
             }
         }
 
-        // Bottom chrome on the neutral matte: EXIF/histogram (photo) or transport bar (developed clip), then toolbar.
-        AnimatedVisibility(
-            visible = chromeVisible,
-            enter = fadeIn(chromeFade),
-            exit = fadeOut(chromeFade),
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = Space.x4, vertical = Space.x3),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(Space.x3),
-            ) {
-                tickerMessage?.let { msg ->
-                    StatusPill(text = msg, tone = app.silvr.ui.expressive.StatusTone.Neutral, announce = true)
-                }
-                if (currentClipState != null) {
-                    if (currentClipState.status == ClipStatus.Developed && !clipPlayback.playbackError) {
-                        val bound = clipPlayback.boundShotId == shot.id
-                        val clipDuration = if (bound && clipPlayback.durationMs > 0L) {
-                            clipPlayback.durationMs
-                        } else {
-                            info.clip?.lengthMs ?: 0L
-                        }
-                        ClipTransportBar(
-                            isPlaying = bound && clipPlayback.isPlaying,
-                            positionMs = if (bound) clipPlayback.positionMs else 0L,
-                            durationMs = clipDuration,
-                            muted = clipMuted,
-                            scrubbing = bound && clipPlayback.scrubbing,
-                            scrubPositionMs = clipPlayback.scrubPositionMs,
-                            onTogglePlay = { clipPlayback.togglePlay() },
-                            onScrubChange = { ms ->
-                                clipPlayback.scrubbing = true
-                                clipPlayback.scrubPositionMs = ms
-                            },
-                            onScrubFinished = {
-                                if (clipPlayback.scrubbing) {
-                                    clipPlayback.seekTo(clipPlayback.scrubPositionMs)
-                                    clipPlayback.scrubbing = false
-                                }
-                            },
-                            onToggleMute = { clipMuted = !clipMuted },
-                        )
-                    }
-                } else {
-                    Surface(
-                        shape = SilvrShape.Full,
-                        color = matteScrim,
-                    ) {
-                        Row(
-                            Modifier.padding(horizontal = Space.x4, vertical = Space.x2),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Space.x3),
-                        ) {
-                            Text(
-                                viewerExifSummary(photoFacts?.exposureNs, photoFacts?.iso, optics),
-                                color = SilvrColors.onPhotoMatteVariant,
-                                style = Silvr.tabular.small,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            photoFacts?.histogram?.let { bins ->
-                                SilvrHistogramSpark(
-                                    bins = resampleBins(bins, 24),
-                                    modifier = Modifier.size(SilvrSize.HistogramWidth, SilvrSize.HistogramHeight),
-                                )
-                            }
-                        }
-                    }
-                }
-                SilvrFloatingToolbar(
-                    items = toolbarSpec.items.map(::toolbarItemFor),
-                    modifier = Modifier.animateEnterExit(
-                        enter = silvrToolbarEnter(reducedMotion),
-                        exit = silvrToolbarExit(reducedMotion),
-                    ),
-                    primary = toolbarSpec.primary?.let(::toolbarItemFor),
-                )
-            }
-        }
-
         // What a batch acts on: the selected items the filter shows, never hidden ones.
-        val selectedEntries = RollBrowser.filterEntries(allEntries, rollFilter, filmFilterId).filter { selectedIds[it.shot.id] == true }
+        val selectedEntries = remember(allEntries, rollFilter, filmFilterId, selectedIds.toMap()) {
+            RollBrowser.filterEntries(allEntries, rollFilter, filmFilterId).filter { selectedIds[it.shot.id] == true }
+        }
 
         AnimatedVisibility(
             visible = gridOpen,
@@ -855,6 +864,24 @@ private fun ViewerContent(
                     onRetryClip = { failedEntry ->
                         s.haptics.click()
                         retryClip(failedEntry)
+                    },
+                    onQuickFavorite = { clicked ->
+                        setFavorite(listOf(clicked.shot), !clicked.info.favorite)
+                    },
+                    onQuickEdit = { clicked ->
+                        if (!clicked.isClip) onEdit(clicked.shot)
+                    },
+                    onQuickShare = { clicked ->
+                        clicked.info.developed?.let { uri ->
+                            shareMediaUri(context, uri, if (clicked.isClip) "video/mp4" else "image/jpeg")
+                        }
+                    },
+                    onQuickDelete = { clicked ->
+                        if (clicked.isClip && isEntryDeveloping(clicked.info)) {
+                            pendingCancelClip = clicked
+                        } else {
+                            pendingDeleteSingle = clicked
+                        }
                     },
                 )
             }

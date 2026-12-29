@@ -38,15 +38,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import app.silvr.R
+import app.silvr.glass.GlassAppearance
+import app.silvr.glass.GlassHaptics
+import app.silvr.glass.LocalGlassConfig
+import app.silvr.glass.LocalGlassHaptics
+import app.silvr.glass.resolveGlassConfig
+import app.silvr.glass.sizedFor
 
 /*
- * Silvr Expressive tokens (docs/plan-ui-rebuild-m3-expressive.md): full Google Material 3
- * Expressive with a dynamic OKLab dark tonal palette seeded from the loaded film stock's accent,
+ * Silvr Expressive + MaterialGlass tokens: full Google Material 3 Expressive paired with optical
+ * liquid glass, a dynamic OKLab dark tonal palette seeded from the loaded film stock's accent,
  * smooth animated theme cross-fades, amber for live states, crimson for failures, and a strictly
  * achromatic photo matte behind photographs.
  *
- * Screens and ui/expressive/ read MaterialTheme.colorScheme.*, Silvr.overlay, and Silvr.shutter
- * for all dynamic colours; SilvrColors holds only fixed semantic constants.
+ * Screens and ui/expressive/ read MaterialTheme.colorScheme.*, Silvr.overlay, Silvr.shutter, and
+ * SilvrGlass.* for all dynamic colours and glass sizing; SilvrColors holds only fixed semantic constants.
  */
 
 /** Spacing scale (`4 dp` base unit) plus hairline strokes. Single source of truth across `ui/`. */
@@ -87,6 +93,9 @@ object SilvrColors {
 
     /** The Neutral Matte Rule: behind photos and between them, strictly achromatic. */
     val photoMatte = Color(0xFF0E0E0E)
+
+    /** Strictly achromatic dark-room glass tint over Viewer, Roll, and Editor photos. */
+    val photoMatteGlass = Color(0xFF181818)
     val onPhotoMatte = Color(0xFFE6E6E6)
     val onPhotoMatteVariant = Color(0xFFA8A8A8)
 }
@@ -235,11 +244,45 @@ object SilvrSize {
     val HeroBadge = 88.dp
     val HeroBadgeIcon = 36.dp
     val DialogMaxWidth = 384.dp
+    val GlassToolbarExit = 112.dp
+    val GlassTopClearance = 72.dp
+    val GlassBottomClearance = 88.dp
 
     /** The exposure scale shown at the viewfinder's edge while dragging for exposure. */
     val ExposureScaleWidth = 24.dp
     val ExposureScaleHeight = 160.dp
     val ScaleStroke = 2.dp
+}
+
+/** Optical glass geometry, blur, and tint-alpha tokens calibrated for dark-room photography. */
+object SilvrGlass {
+    val LiveBlur = 1.dp
+    val StillBlur = 2.dp
+    val CornerFull = 48.dp
+    val CornerPanel = 28.dp
+    val CornerCard = 16.dp
+    val CornerChip = 12.dp
+    val CornerSmall = 8.dp
+    const val TintAlphaViewfinder = 0.68f
+    const val TintAlphaPhoto = 0.72f
+    const val TintAlphaPanel = 0.80f
+    const val TintAlphaActive = 0.86f
+    const val SpecularRimAlpha = 0.16f
+
+    /** Crisp 1 dp blur over live TextureView camera viewfinder & video playback. */
+    val LiveAppearance = GlassAppearance(blurRadius = LiveBlur).sizedFor(SilvrSize.ButtonHeightSmall)
+
+    /** 2 dp blur over static photos, film picker, and roll grid. */
+    val StillAppearance = GlassAppearance(blurRadius = StillBlur).sizedFor(SilvrSize.ButtonHeightSmall)
+
+    /** Sized for 64 dp floating toolbars and 56 dp attached FABs over photos/grids. */
+    val ToolbarAppearance = GlassAppearance(blurRadius = StillBlur).sizedFor(SilvrSize.TopBar)
+
+    /** Sized for live video transport & floating panels. */
+    val LivePanelAppearance = GlassAppearance(blurRadius = LiveBlur).sizedFor(SilvrSize.TopBar)
+
+    /** Sized for floating darkroom editor panels over the neutral photo matte. */
+    val PanelAppearance = GlassAppearance(blurRadius = StillBlur).sizedFor(SilvrSize.TopBar)
 }
 
 /** The Material 3 Expressive corner scale on Silvr's 4 dp grid. */
@@ -273,87 +316,71 @@ val SilvrMaterialShapes = Shapes(
     extraExtraLarge = SilvrShape.ExtraExtraLarge,
 )
 
-/** Google Sans Flex (SIL OFL 1.1) at one weight and roundness (`ROND`, 0 to 100). */
-private fun googleSansFlex(weight: FontWeight, roundness: Float = 0f) = Font(
+/**
+ * Google Sans Flex (SIL OFL 1.1) with optical sizing (`opsz` matching the style's point size),
+ * weight (`wght`), and roundness (`ROND`, 0 to 100) for Apple HIG-grade optical legibility.
+ */
+private fun googleSansFlex(weight: FontWeight, opticalSize: Float = 16f, roundness: Float = 0f) = Font(
     R.font.google_sans_flex,
     weight = weight,
     variationSettings = FontVariation.Settings(
         FontVariation.weight(weight.weight),
+        FontVariation.Setting("opsz", opticalSize.coerceIn(6f, 144f)),
         FontVariation.Setting("ROND", roundness),
     ),
 )
 
-/** The UI face. */
+/** The UI face (default body optical size). */
 val GoogleSansFlex = FontFamily(
-    googleSansFlex(FontWeight.Normal),
-    googleSansFlex(FontWeight.Medium),
-    googleSansFlex(FontWeight.SemiBold),
-    googleSansFlex(FontWeight.Bold),
+    googleSansFlex(FontWeight.Normal, opticalSize = 14f),
+    googleSansFlex(FontWeight.Medium, opticalSize = 14f),
+    googleSansFlex(FontWeight.SemiBold, opticalSize = 14f),
+    googleSansFlex(FontWeight.Bold, opticalSize = 14f),
 )
 
 /** The same face fully rounded: display and headline sizes and the countdown numeral only. */
 val GoogleSansFlexRounded = FontFamily(
-    googleSansFlex(FontWeight.Normal, 100f),
-    googleSansFlex(FontWeight.Medium, 100f),
-    googleSansFlex(FontWeight.SemiBold, 100f),
+    googleSansFlex(FontWeight.Normal, opticalSize = 36f, roundness = 100f),
+    googleSansFlex(FontWeight.Medium, opticalSize = 28f, roundness = 100f),
+    googleSansFlex(FontWeight.SemiBold, opticalSize = 48f, roundness = 100f),
 )
 
-private fun style(family: FontFamily, weight: FontWeight, size: Int, line: Int) =
-    TextStyle(fontFamily = family, fontWeight = weight, fontSize = size.sp, lineHeight = line.sp)
+private fun opticalStyle(weight: FontWeight, size: Int, line: Int, roundness: Float = 0f) = TextStyle(
+    fontFamily = FontFamily(googleSansFlex(weight, opticalSize = size.toFloat(), roundness = roundness)),
+    fontWeight = weight,
+    fontSize = size.sp,
+    lineHeight = line.sp,
+)
 
-/** The Material type scale in Google Sans Flex; rounded on display and headline sizes. */
+/** The Material type scale in optically sized Google Sans Flex; rounded on display and headline sizes. */
 val SilvrTypography = Typography(
-    displayLarge = style(GoogleSansFlexRounded, FontWeight.Normal, 57, 64),
-    displayMedium = style(GoogleSansFlexRounded, FontWeight.Normal, 45, 52),
-    displaySmall = style(GoogleSansFlexRounded, FontWeight.Normal, 36, 44),
-    headlineLarge = style(GoogleSansFlexRounded, FontWeight.Medium, 32, 40),
-    headlineMedium = style(GoogleSansFlexRounded, FontWeight.Medium, 28, 36),
-    headlineSmall = style(GoogleSansFlexRounded, FontWeight.Medium, 24, 32),
-    titleLarge = style(GoogleSansFlex, FontWeight.Medium, 22, 28),
-    titleMedium = style(GoogleSansFlex, FontWeight.SemiBold, 16, 24),
-    titleSmall = style(GoogleSansFlex, FontWeight.SemiBold, 14, 20),
-    bodyLarge = style(GoogleSansFlex, FontWeight.Normal, 16, 24),
-    bodyMedium = style(GoogleSansFlex, FontWeight.Normal, 14, 20),
-    bodySmall = style(GoogleSansFlex, FontWeight.Normal, 12, 16),
-    labelLarge = style(GoogleSansFlex, FontWeight.SemiBold, 14, 20),
-    labelMedium = style(GoogleSansFlex, FontWeight.SemiBold, 12, 16),
-    labelSmall = style(GoogleSansFlex, FontWeight.SemiBold, 11, 16),
+    displayLarge = opticalStyle(FontWeight.Normal, 57, 64, roundness = 100f),
+    displayMedium = opticalStyle(FontWeight.Normal, 45, 52, roundness = 100f),
+    displaySmall = opticalStyle(FontWeight.Normal, 36, 44, roundness = 100f),
+    headlineLarge = opticalStyle(FontWeight.Medium, 32, 40, roundness = 100f),
+    headlineMedium = opticalStyle(FontWeight.Medium, 28, 36, roundness = 100f),
+    headlineSmall = opticalStyle(FontWeight.Medium, 24, 32, roundness = 100f),
+    titleLarge = opticalStyle(FontWeight.Medium, 22, 28),
+    titleMedium = opticalStyle(FontWeight.SemiBold, 16, 24),
+    titleSmall = opticalStyle(FontWeight.SemiBold, 14, 20),
+    bodyLarge = opticalStyle(FontWeight.Normal, 16, 24),
+    bodyMedium = opticalStyle(FontWeight.Normal, 14, 20),
+    bodySmall = opticalStyle(FontWeight.Normal, 12, 16),
+    labelLarge = opticalStyle(FontWeight.SemiBold, 14, 20),
+    labelMedium = opticalStyle(FontWeight.SemiBold, 12, 16),
+    labelSmall = opticalStyle(FontWeight.SemiBold, 11, 16),
 )
 
 /** Tight-leading label for up-to-two-line film card names on 76 dp carousel cards. */
-val SilvrCardLabel = style(GoogleSansFlex, FontWeight.SemiBold, 11, 13)
+val SilvrCardLabel = opticalStyle(FontWeight.SemiBold, 11, 13)
 
 /** Tabular-numeral styles for live readouts (shutter, ISO, EV, timecode, storage, slider values). */
 @Immutable
 object SilvrTabularType {
-    val hero = TextStyle(
-        fontFamily = GoogleSansFlexRounded,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 56.sp,
-        lineHeight = 60.sp,
-        fontFeatureSettings = "tnum",
-    )
-    val large = TextStyle(
-        fontFamily = GoogleSansFlex,
-        fontWeight = FontWeight.Medium,
-        fontSize = 24.sp,
-        lineHeight = 28.sp,
-        fontFeatureSettings = "tnum",
-    )
-    val medium = TextStyle(
-        fontFamily = GoogleSansFlex,
-        fontWeight = FontWeight.Medium,
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
-        fontFeatureSettings = "tnum",
-    )
-    val small = TextStyle(
-        fontFamily = GoogleSansFlex,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 13.sp,
-        lineHeight = 16.sp,
-        fontFeatureSettings = "tnum",
-    )
+    val hero = opticalStyle(FontWeight.SemiBold, 56, 60, roundness = 100f).copy(fontFeatureSettings = "tnum")
+    val large = opticalStyle(FontWeight.Medium, 24, 28).copy(fontFeatureSettings = "tnum")
+    val medium = opticalStyle(FontWeight.Medium, 15, 20).copy(fontFeatureSettings = "tnum")
+    val small = opticalStyle(FontWeight.SemiBold, 13, 16).copy(fontFeatureSettings = "tnum")
 
     /** `bodySmall` with tabular numerals: a row's note, which may carry a changing number ("10 frames of 1/20 s"). */
     val note = SilvrTypography.bodySmall.copy(fontFeatureSettings = "tnum")
@@ -372,15 +399,21 @@ object Motion {
 /** Phone haptics provider passed from Services. */
 val LocalHaptics = staticCompositionLocalOf<Haptics?> { null }
 
-/** Whether Android's system "Remove animations" setting is active. */
+/** Hoisted once in [SilvrTheme] so leaf composables never repeat Settings Binder IPCs. */
+val LocalReducedMotion = compositionLocalOf<Boolean?> { null }
+
 @Composable
-fun rememberReducedMotion(): Boolean {
+private fun rememberSystemReducedMotion(): Boolean {
     val context = LocalContext.current
-    return remember {
+    return remember(context) {
         runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
             .getOrDefault(false)
     }
 }
+
+/** Whether Android's system "Remove animations" setting is active. */
+@Composable
+fun rememberReducedMotion(): Boolean = LocalReducedMotion.current ?: rememberSystemReducedMotion()
 
 // ---- Theme ---------------------------------------------------------------------------------------
 
@@ -464,18 +497,39 @@ private fun animateSilvrColorScheme(target: ColorScheme, reducedMotion: Boolean)
 }
 
 /**
- * Installs Full Google Material 3 Expressive: `MaterialExpressiveTheme` with a dynamic OKLab dark
- * tonal palette derived from [filmTheme], smooth animated palette cross-fades on stock switches,
- * `MotionScheme.expressive()`, the Expressive corner scale, and Google Sans Flex.
+ * Installs Full Google Material 3 Expressive + MaterialGlass: `MaterialExpressiveTheme` with a
+ * dynamic OKLab dark tonal palette derived from [filmTheme], smooth animated palette cross-fades
+ * on stock switches, `MotionScheme.expressive()`, optically sized Google Sans Flex, hoisted
+ * [LocalReducedMotion], thermal/accessibility-aware [LocalGlassConfig], and [LocalGlassHaptics].
  */
 @Composable
 fun SilvrTheme(
     filmTheme: FilmTheme = FilmPalette.Default,
+    thermalQuality: Float = 1f,
+    reduceGlassEffects: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
-    val reducedMotion = rememberReducedMotion()
+    val haptics = LocalHaptics.current
+    val reducedMotion = rememberSystemReducedMotion()
+    val glassConfig = remember(thermalQuality, reduceGlassEffects, reducedMotion) {
+        resolveGlassConfig(
+            thermalQuality = thermalQuality,
+            reduceTransparency = reduceGlassEffects,
+            reducedMotion = reducedMotion,
+        )
+    }
+    val glassHaptics = remember(haptics) {
+        haptics?.let { h ->
+            object : GlassHaptics {
+                override fun tick() = h.tick()
+                override fun selection() = h.selection()
+                override fun confirm() = h.confirm()
+                override fun longPress() = h.confirm()
+            }
+        }
+    }
     val targetScheme = remember(filmTheme) { silvrColorScheme(filmTheme) }
     val colorScheme = animateSilvrColorScheme(targetScheme, reducedMotion)
 
@@ -496,6 +550,9 @@ fun SilvrTheme(
     ) {
         CompositionLocalProvider(
             LocalFilmTheme provides filmTheme,
+            LocalReducedMotion provides reducedMotion,
+            LocalGlassConfig provides glassConfig,
+            LocalGlassHaptics provides glassHaptics,
             LocalContentColor provides colorScheme.onSurface,
             LocalTextStyle provides SilvrTypography.bodyMedium,
             content = content,

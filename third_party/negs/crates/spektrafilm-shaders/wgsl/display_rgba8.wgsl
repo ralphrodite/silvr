@@ -7,7 +7,10 @@
 struct Params {
     n_pixels: u32,
     encoded: u32,
-    _pad: vec2<u32>,
+    apply_post_scan: u32,
+    _pad: u32,
+    // Rows of (RGB_to_RGB - identity); w unused. Applied when apply_post_scan != 0.
+    delta: array<vec4<f32>, 3>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -15,6 +18,13 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> rgba: array<u32>;
 @group(0) @binding(3) var<uniform> post: Post;
 @group(0) @binding(4) var<storage, read> post_tables: array<f32>;
+
+fn srgb_encode_post_scan(x: f32) -> f32 {
+    if x <= 0.0031308 {
+        return 12.92 * x;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
 
 fn display_clip(v: f32) -> f32 {
     // NaN by its bits: compilers may fold `v != v` away.
@@ -45,6 +55,13 @@ fn main(
         return;
     }
     let base = idx * 3u;
-    let c = post_rgb(vec3<f32>(display_clip(rgb[base]), display_clip(rgb[base + 1u]), display_clip(rgb[base + 2u])));
+    var raw = vec3<f32>(rgb[base], rgb[base + 1u], rgb[base + 2u]);
+    if params.apply_post_scan != 0u {
+        let r = raw.x + dot(params.delta[0].xyz, raw);
+        let g = raw.y + dot(params.delta[1].xyz, raw);
+        let b = raw.z + dot(params.delta[2].xyz, raw);
+        raw = vec3<f32>(srgb_encode_post_scan(r), srgb_encode_post_scan(g), srgb_encode_post_scan(b));
+    }
+    let c = post_rgb(vec3<f32>(display_clip(raw.x), display_clip(raw.y), display_clip(raw.z)));
     rgba[idx] = display_byte(c.r) | (display_byte(c.g) << 8u) | (display_byte(c.b) << 16u) | 0xff000000u;
 }

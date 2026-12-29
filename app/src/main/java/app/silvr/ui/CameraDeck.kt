@@ -1,17 +1,12 @@
 package app.silvr.ui
 
 import android.graphics.Bitmap
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -42,10 +37,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +72,7 @@ import app.silvr.film.VideoFrameSize
 import app.silvr.film.VideoGate
 import app.silvr.film.VideoStocks
 import app.silvr.gl.LumaMeterMode
+import app.silvr.glass.adaptiveGlass
 import app.silvr.settings.Aspect
 import app.silvr.settings.SilvrSettings
 import app.silvr.ui.expressive.CaptureKind
@@ -415,10 +411,12 @@ internal fun CameraTopControls(
     meterError: Float? = null,
     captureKind: CaptureKind = CaptureKind.Photo,
     videoRecording: VideoRecordingState = VideoRecordingState.Idle,
+    videoRecordingFlow: kotlinx.coroutines.flow.StateFlow<VideoRecordingState>? = null,
     videoRemainingSeconds: Long? = null,
 ) {
+    val activeRecording = videoRecordingFlow?.collectAsState()?.value ?: videoRecording
     val isVideo = captureKind == CaptureKind.Video
-    val recordingActive = isVideo && videoRecording !is VideoRecordingState.Idle
+    val recordingActive = isVideo && activeRecording !is VideoRecordingState.Idle
     val mode = captureModeOf(settings)
     val modeLabel = captureModeCapLabel(mode, rawSupported = cam.raw, cameraReady = cam.ready, hdrSkipped = hdrSkipped)
     val fallback = hdrSkipped || (cam.ready && !cam.raw && mode != CaptureMode.Jpeg)
@@ -428,10 +426,6 @@ internal fun CameraTopControls(
         bursting -> TopPillKind.Burst
         else -> TopPillKind.Mode
     }
-    val reducedMotion = rememberReducedMotion()
-    val effectsSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
-    val spatialSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastSpatialSpec()
-    val sizeSpec = if (reducedMotion) snap<IntSize>() else MaterialTheme.motionScheme.fastSpatialSpec()
     Row(
         modifier
             .fillMaxWidth()
@@ -440,7 +434,7 @@ internal fun CameraTopControls(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(SilvrSize.TouchTarget), contentAlignment = Alignment.Center) {
-            if (flashAvailable) {
+            app.silvr.ui.expressive.GlassReveal(visible = flashAvailable) {
                 OverlayIconButton(
                     symbol = flashSymbol(settings.flash),
                     description = flashDescription(settings.flash),
@@ -451,83 +445,64 @@ internal fun CameraTopControls(
             }
         }
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            val activeRecordingPill: Triple<String, StatusTone, Boolean>? = when (val rec = videoRecording) {
-                is VideoRecordingState.Recording -> Triple(
-                    recordingPillLabel(rec.elapsedMs, rec.remainingSeconds),
-                    recordingPillTone(rec.remainingSeconds),
-                    false,
-                )
-                VideoRecordingState.Starting -> Triple("Starting…", StatusTone.Caution, true)
-                VideoRecordingState.Stopping -> Triple("Saving clip…", StatusTone.Caution, false)
-                VideoRecordingState.Idle -> null
-            }
-            // Hold the last recording label while AnimatedContent fades Recording back to Mode.
-            val lastRecordingPill = remember { arrayOfNulls<Triple<String, StatusTone, Boolean>>(1) }
-            if (activeRecordingPill != null) lastRecordingPill[0] = activeRecordingPill
-            AnimatedContent(
-                targetState = pillKind,
-                transitionSpec = {
-                    val enter = fadeIn(effectsSpec) + if (reducedMotion) fadeIn(snap()) else scaleIn(spatialSpec, initialScale = 0.92f)
-                    val exit = fadeOut(effectsSpec) + if (reducedMotion) fadeOut(snap()) else scaleOut(spatialSpec, targetScale = 0.92f)
-                    (enter togetherWith exit).using(SizeTransform(clip = false) { _, _ -> sizeSpec })
-                },
-                label = "modeStatusMorph",
-            ) { kind ->
-                when (kind) {
-                    TopPillKind.Recording -> {
-                        val pill = activeRecordingPill ?: lastRecordingPill[0]
-                        if (pill != null) {
-                            StatusPill(text = pill.first, tone = pill.second, announce = pill.third)
-                        }
-                    }
-                    TopPillKind.Burst -> {
-                        StatusPill(if (nightStack) "Hold still · Night" else "Hold still · HDR", symbol = Symbol.HoldStill, announce = true)
-                    }
-                    TopPillKind.Mode -> if (isVideo) {
-                        val lowTime = videoModePillCaution(videoRemainingSeconds)
-                        val criticalStorage = videoRemainingSeconds != null &&
-                            videoRemainingSeconds < StorageMonitor.CRITICAL_REMAINING_SECONDS
-                        val baseLabel = videoModePillLabel(
-                            fps = settings.videoFps,
-                            frameSize = VideoFrameSize.Standard,
-                            wbKelvin = settings.videoWbKelvin,
-                            ev = cam.ev,
-                            remainingSeconds = null,
+            when (pillKind) {
+                TopPillKind.Recording -> {
+                    val pill = when (val rec = activeRecording) {
+                        is VideoRecordingState.Recording -> Triple(
+                            recordingPillLabel(rec.elapsedMs, rec.remainingSeconds),
+                            recordingPillTone(rec.remainingSeconds),
+                            false,
                         )
-                        ModePill(
-                            label = baseLabel,
-                            description = buildString {
-                                append("Video settings: ")
-                                append(baseLabel)
-                                if (lowTime != null) append(", $lowTime")
-                                append(". Opens video controls")
-                            },
-                            onClick = onMode,
-                            warning = criticalStorage,
-                            caution = lowTime,
-                        )
-                    } else {
-                        ModePill(
-                            label = modePillLabel(modeLabel, settings.timerMode, settings.wbKelvin, cam.ev, shutterNs?.let(::formatShutter)),
-                            description = captureModeCapDescription(mode, cam.raw, cam.ready, hdrSkipped, popoverOpen = false) +
-                                shutterPriorityDescription(shutterNs, meterError) +
-                                (if (slowShutter != null && shutterNs == null) ". Slow shutter, $slowShutter, hold steady" else "") +
-                                ". Opens camera controls",
-                            onClick = onMode,
-                            warning = fallback,
-                            // A held speed is already in the label; the amber slot then shows the meter's error.
-                            caution = if (shutterNs != null) meterError?.let(::formatEv) else slowShutter,
-                        )
+                        VideoRecordingState.Starting -> Triple("Starting…", StatusTone.Caution, true)
+                        VideoRecordingState.Stopping -> Triple("Saving clip…", StatusTone.Caution, false)
+                        VideoRecordingState.Idle -> null
                     }
+                    if (pill != null) {
+                        StatusPill(text = pill.first, tone = pill.second, announce = pill.third)
+                    }
+                }
+                TopPillKind.Burst -> {
+                    StatusPill(if (nightStack) "Hold still · Night" else "Hold still · HDR", symbol = Symbol.HoldStill, announce = true)
+                }
+                TopPillKind.Mode -> if (isVideo) {
+                    val lowTime = videoModePillCaution(videoRemainingSeconds)
+                    val criticalStorage = videoRemainingSeconds != null &&
+                        videoRemainingSeconds < StorageMonitor.CRITICAL_REMAINING_SECONDS
+                    val baseLabel = videoModePillLabel(
+                        fps = settings.videoFps,
+                        frameSize = VideoFrameSize.Standard,
+                        wbKelvin = settings.videoWbKelvin,
+                        ev = cam.ev,
+                        remainingSeconds = null,
+                    )
+                    ModePill(
+                        label = baseLabel,
+                        description = buildString {
+                            append("Video settings: ")
+                            append(baseLabel)
+                            if (lowTime != null) append(", $lowTime")
+                            append(". Opens video controls")
+                        },
+                        onClick = onMode,
+                        warning = criticalStorage,
+                        caution = lowTime,
+                    )
+                } else {
+                    ModePill(
+                        label = modePillLabel(modeLabel, settings.timerMode, settings.wbKelvin, cam.ev, shutterNs?.let(::formatShutter)),
+                        description = captureModeCapDescription(mode, cam.raw, cam.ready, hdrSkipped, popoverOpen = false) +
+                            shutterPriorityDescription(shutterNs, meterError) +
+                            (if (slowShutter != null && shutterNs == null) ". Slow shutter, $slowShutter, hold steady" else "") +
+                            ". Opens camera controls",
+                        onClick = onMode,
+                        warning = fallback,
+                        caution = if (shutterNs != null) meterError?.let(::formatEv) else slowShutter,
+                    )
                 }
             }
         }
         Box(Modifier.size(SilvrSize.TouchTarget), contentAlignment = Alignment.Center) {
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !recordingActive,
-                enter = fadeIn(effectsSpec),
-                exit = fadeOut(effectsSpec),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = !recordingActive) {
                 OverlayIconButton(Symbol.Settings, "Settings", onClick = onSettings, enabled = !bursting)
             }
         }
@@ -535,12 +510,13 @@ internal fun CameraTopControls(
 }
 
 /**
- * An alert over the bottom of the viewfinder: failures in crimson, fallbacks and warnings in amber.
- * TalkBack reads it when it appears or changes.
+ * Optical-glass alert pill over the bottom of the viewfinder: failures in crimson, fallbacks and
+ * warnings in amber. TalkBack reads it when it appears or changes.
  */
 @Composable
 internal fun CameraAlertPill(alert: CameraAlert, onAction: (() -> Unit)?) {
     val haptics = LocalHaptics.current
+    val scheme = MaterialTheme.colorScheme
     val warning = alert.kind in setOf(
         CameraAlertKind.FlashBlocksHdr,
         CameraAlertKind.TooDarkForHdr,
@@ -558,22 +534,26 @@ internal fun CameraAlertPill(alert: CameraAlert, onAction: (() -> Unit)?) {
     val container = when {
         alert.isDanger -> SilvrColors.errorContainer
         warning -> SilvrColors.liveContainer
-        else -> Silvr.overlay
+        else -> scheme.surfaceContainerHigh
     }
     val ink = when {
         alert.isDanger -> SilvrColors.onErrorContainer
         warning -> SilvrColors.onLiveContainer
-        else -> MaterialTheme.colorScheme.onSurface
+        else -> scheme.onSurface
     }
-    Surface(
+    val tintAlpha = if (alert.isDanger || warning) SilvrGlass.TintAlphaActive else SilvrGlass.TintAlphaViewfinder
+    Box(
         modifier = Modifier
             .widthIn(max = SilvrSize.AlertMaxWidth)
             .heightIn(min = SilvrSize.ButtonHeightSmall)
+            .adaptiveGlass(
+                cornerRadius = SilvrGlass.CornerFull,
+                tint = container.copy(alpha = tintAlpha),
+                appearance = SilvrGlass.LiveAppearance,
+            )
             .semantics { liveRegion = LiveRegionMode.Polite }
             .pointerInput(Unit) { detectTapGestures {} },
-        shape = SilvrShape.Full,
-        color = container,
-        contentColor = ink,
+        contentAlignment = Alignment.Center,
     ) {
         Row(
             Modifier.padding(start = Space.x4, end = if (alert.actionLabel != null) Space.x1 else Space.x4),
@@ -585,6 +565,7 @@ internal fun CameraAlertPill(alert: CameraAlert, onAction: (() -> Unit)?) {
                 Modifier
                     .weight(1f, fill = false)
                     .padding(vertical = Space.x2),
+                color = ink,
                 style = if (tabular) Silvr.tabular.small else MaterialTheme.typography.labelMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -602,7 +583,7 @@ internal fun CameraAlertPill(alert: CameraAlert, onAction: (() -> Unit)?) {
                         color = when {
                             alert.isDanger -> SilvrColors.error
                             warning -> SilvrColors.live
-                            else -> MaterialTheme.colorScheme.primary
+                            else -> scheme.primary
                         },
                         style = MaterialTheme.typography.labelLarge,
                     )
@@ -612,7 +593,7 @@ internal fun CameraAlertPill(alert: CameraAlert, onAction: (() -> Unit)?) {
     }
 }
 
-/** The film advisor's line over the viewfinder ("Night: try Portra 800"), with Film and dismiss. */
+/** The film advisor's optical-glass pill over the viewfinder ("Night: try Portra 800"). */
 @Composable
 internal fun CameraAdvisorPill(
     message: String,
@@ -621,13 +602,17 @@ internal fun CameraAdvisorPill(
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHaptics.current
-    Surface(
+    val scheme = MaterialTheme.colorScheme
+    Box(
         modifier = modifier
             .widthIn(max = SilvrSize.AlertMaxWidth)
+            .adaptiveGlass(
+                cornerRadius = SilvrGlass.CornerFull,
+                tint = scheme.surfaceContainerHigh.copy(alpha = SilvrGlass.TintAlphaViewfinder),
+                appearance = SilvrGlass.LiveAppearance,
+            )
             .pointerInput(Unit) { detectTapGestures {} },
-        shape = SilvrShape.Full,
-        color = Silvr.overlay,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        contentAlignment = Alignment.Center,
     ) {
         Row(
             Modifier.padding(start = Space.x3),
@@ -637,7 +622,7 @@ internal fun CameraAdvisorPill(
             Icon(
                 painterResource(Symbol.Advice.res),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = scheme.primary,
                 modifier = Modifier.size(SilvrSize.IconSmall),
             )
             Text(
@@ -649,6 +634,7 @@ internal fun CameraAdvisorPill(
                         onOpenFilm()
                     }
                     .padding(vertical = Space.x2),
+                color = scheme.onSurface,
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -661,7 +647,7 @@ internal fun CameraAdvisorPill(
                 contentPadding = PaddingValues(horizontal = Space.x2),
                 modifier = Modifier.defaultMinSize(minHeight = SilvrSize.TouchTarget),
             ) {
-                Text("Film", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                Text("Film", color = scheme.primary, style = MaterialTheme.typography.labelLarge)
             }
             val reducedMotion = rememberReducedMotion()
             IconButton(
@@ -678,7 +664,7 @@ internal fun CameraAdvisorPill(
                 Icon(
                     painterResource(Symbol.Close.res),
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = scheme.onSurfaceVariant,
                     modifier = Modifier.size(SilvrSize.IconSmall),
                 )
             }
@@ -689,11 +675,9 @@ internal fun CameraAdvisorPill(
 // ---- The deck ---------------------------------------------------------------------------------------
 
 /**
- * The film carousel while [open]: a strip on the deck's surface that rises from the deck's top
- * edge over the bottom of the viewfinder, so opening it never resizes the picture. Place it with
- * its bottom on the deck's top. Touches in the strip never reach the viewfinder underneath (tap to
- * focus, drag for exposure). [onHeightChanged] reports the strip's full height in pixels, so the
- * viewfinder can lift its own bottom overlays above it.
+ * The film carousel while [open]: an optical frosted-glass shelf that rises from the deck's top
+ * edge over the bottom of the viewfinder without resizing the picture. Scrolling cards inside remain
+ * solid/matte for 60fps fluidity while the shelf container itself refracts the viewfinder.
  */
 @Composable
 internal fun FilmTray(
@@ -710,6 +694,7 @@ internal fun FilmTray(
     val reducedMotion = rememberReducedMotion()
     val sizeSpec = if (reducedMotion) snap<IntSize>() else MaterialTheme.motionScheme.defaultSpatialSpec()
     val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
+    val scheme = MaterialTheme.colorScheme
     AnimatedVisibility(
         visible = open,
         modifier = modifier,
@@ -720,10 +705,10 @@ internal fun FilmTray(
             Modifier
                 .fillMaxWidth()
                 .onSizeChanged { onHeightChanged(it.height) }
-                .background(MaterialTheme.colorScheme.surface)
+                .background(scheme.surfaceContainerLow.copy(alpha = SilvrGlass.TintAlphaPanel), SilvrShape.SheetTop)
                 .pointerInput(Unit) { detectTapGestures {} }
                 .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-                .padding(top = Space.x2),
+                .padding(top = Space.x3, bottom = Space.x2),
         ) {
             FilmCarousel(
                 items = films,
@@ -738,12 +723,9 @@ internal fun FilmTray(
 }
 
 /**
- * The deck under the viewfinder: a compact loaded-film trigger pill (opening the [FilmTray] above
- * the deck on tap, so the viewfinder stays uncluttered by default), then flip, the shutter on its
- * seat and the last shot with its develop ring, then the Photo | Video switch centred under the
- * shutter. While [recording], the deck collapses to a locked stock caption and the stop shutter
- * without changing height, so the viewfinder never resizes and nothing can switch stocks or
- * navigate away mid-clip.
+ * The deck under the viewfinder: a MaterialGlass [FilmTriggerPill] split button (leading toggles
+ * [FilmTray], trailing opens All Films), then glass flip, the shutter on its specular seat and
+ * the glass-ringed last shot, then the MaterialGlass Photo | Video [CaptureSwitch].
  */
 @Composable
 internal fun CameraDeck(
@@ -763,14 +745,13 @@ internal fun CameraDeck(
     modifier: Modifier = Modifier,
     filmTrayOpen: Boolean = false,
     onToggleFilmTray: () -> Unit = {},
+    onAllFilms: (() -> Unit)? = null,
     captureKind: CaptureKind = CaptureKind.Photo,
     onCaptureKind: (CaptureKind) -> Unit = {},
     recording: Boolean = false,
     developingProgress: Float? = null,
 ) {
     val loadedItem = films.firstOrNull { it.id == loadedFilm } ?: films.firstOrNull()
-    val reducedMotion = rememberReducedMotion()
-    val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
     Column(
         modifier
             .fillMaxWidth()
@@ -816,6 +797,7 @@ internal fun CameraDeck(
                         hasSuggestion = suggestedFilm != null && suggestedFilm != loadedFilm,
                         enabled = controlsEnabled,
                         onClick = onToggleFilmTray,
+                        onAllFilms = onAllFilms,
                     )
                 }
             }
@@ -829,19 +811,19 @@ internal fun CameraDeck(
         ) {
             ShutterSeat()
             SilvrShutter(state = shutter, onPress = onShutter, kind = captureKind)
-            if (canFlip && !recording) {
+            app.silvr.ui.expressive.GlassReveal(
+                visible = canFlip && !recording,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) {
                 RoundIconButton(
                     symbol = Symbol.CameraSwitch,
                     description = if (front) "Switch to the back camera" else "Switch to the front camera",
                     onClick = onFlip,
                     enabled = controlsEnabled,
-                    modifier = Modifier.align(Alignment.CenterStart),
                 )
             }
-            androidx.compose.animation.AnimatedVisibility(
+            app.silvr.ui.expressive.GlassReveal(
                 visible = !recording,
-                enter = fadeIn(fadeSpec),
-                exit = fadeOut(fadeSpec),
                 modifier = Modifier.align(Alignment.CenterEnd),
             ) {
                 LastShotButton(
@@ -859,11 +841,7 @@ internal fun CameraDeck(
                 .heightIn(min = SilvrSize.ButtonHeight),
             contentAlignment = Alignment.Center,
         ) {
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !recording,
-                enter = fadeIn(fadeSpec),
-                exit = fadeOut(fadeSpec),
-            ) {
+            app.silvr.ui.expressive.GlassReveal(visible = !recording) {
                 CaptureSwitch(
                     kind = captureKind,
                     onKind = onCaptureKind,

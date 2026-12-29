@@ -23,7 +23,8 @@ import kotlin.concurrent.thread
 class ShutterSounds(context: Context) {
     private val appContext = context.applicationContext
     private val audio: AudioManager? = appContext.getSystemService(AudioManager::class.java)
-    private val system = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
+    private val systemLock = Any()
+    private val system = MediaActionSound()
     private val pool = SoundPool.Builder()
         .setMaxStreams(4)
         .setAudioAttributes(
@@ -45,6 +46,11 @@ class ShutterSounds(context: Context) {
     init {
         pool.setOnLoadCompleteListener { _, id, status -> if (status == 0) loaded += id }
         thread(name = "shutter-voices", isDaemon = true) {
+            runCatching {
+                synchronized(systemLock) {
+                    if (!released) system.load(MediaActionSound.SHUTTER_CLICK)
+                }
+            }.onFailure { Log.w(TAG, "system shutter sound not preloaded", it) }
             runCatching { prepare() }.onFailure { Log.w(TAG, "shutter voices not prepared", it) }
         }
     }
@@ -65,17 +71,23 @@ class ShutterSounds(context: Context) {
         // The system click marks the release (short shutter) or the closing (split shutter).
         val systemClick = clip != ShutterClip.Open
         when {
-            quiet -> if (mustPlay && systemClick) system.play(MediaActionSound.SHUTTER_CLICK)
-            kind == null -> if (systemClick) system.play(MediaActionSound.SHUTTER_CLICK)
+            quiet -> if (mustPlay && systemClick) playSystemClick()
+            kind == null -> if (systemClick) playSystemClick()
             else -> {
                 val id = ids[kind to clip]?.takeIf { it in loaded }
                 if (id != null) {
                     pool.play(id, 1f, 1f, 1, 0, 1f)
                 } else if (systemClick) {
                     // No custom recording bundled or not yet loaded: fall back to the system click.
-                    system.play(MediaActionSound.SHUTTER_CLICK)
+                    playSystemClick()
                 }
             }
+        }
+    }
+
+    private fun playSystemClick() {
+        synchronized(systemLock) {
+            if (!released) system.play(MediaActionSound.SHUTTER_CLICK)
         }
     }
 
@@ -91,7 +103,9 @@ class ShutterSounds(context: Context) {
     fun release() {
         released = true
         pool.release()
-        system.release()
+        synchronized(systemLock) {
+            system.release()
+        }
     }
 
     /** Preloads any optional shutter recordings present under `assets/sounds/`. */

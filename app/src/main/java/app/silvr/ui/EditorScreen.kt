@@ -4,18 +4,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -25,18 +22,20 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,7 +61,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -1032,7 +1030,6 @@ private fun Editor(
 
     val haptics = LocalHaptics.current
     val reducedMotion = rememberReducedMotion()
-    val matteScrim = SilvrColors.photoMatte.copy(alpha = 0.78f)
     val unsaved = committed != saved
     val zoomScale = remember(shot.id) { Animatable(1f) }
     val zoomOffsetX = remember(shot.id) { Animatable(0f) }
@@ -1056,399 +1053,419 @@ private fun Editor(
         else -> null
     }
 
-    val panelEnter = if (reducedMotion) {
-        fadeIn(snap())
-    } else {
-        slideInVertically(MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()) { it / 2 } +
-            fadeIn(MaterialTheme.motionScheme.fastEffectsSpec<Float>())
-    }
-    val panelExit = if (reducedMotion) {
-        fadeOut(snap())
-    } else {
-        slideOutVertically(MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()) { it / 2 } +
-            fadeOut(MaterialTheme.motionScheme.fastEffectsSpec<Float>())
-    }
-
-    Column(
-        Modifier
+    app.silvr.glass.GlassScope(
+        modifier = Modifier
             .fillMaxSize()
             .background(SilvrColors.photoMatte),
+        appearance = SilvrGlass.StillAppearance,
     ) {
-        SilvrTopBar(
-            title = shortFilmOrPaperName(filmName),
-            subtitle = when {
-                positive -> "Slide scan"
-                paperName != null -> paperName
-                else -> null
-            },
-            onBack = { leave(onBack) },
-            containerColor = matteScrim,
-            contentColor = SilvrColors.onPhotoMatte,
-            subtitleColor = SilvrColors.onPhotoMatteVariant,
-            titleStyle = MaterialTheme.typography.titleMedium,
-        ) {
-            OutlinedButton(
-                onClick = {
-                    haptics?.tick()
-                    looksOpen = true
-                },
-                shapes = ButtonDefaults.shapes(
-                    shape = SilvrShape.Full,
-                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                ),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = SilvrColors.onPhotoMatte),
-                border = BorderStroke(Space.StateStroke, SilvrColors.onPhotoMatteVariant.copy(alpha = 0.45f)),
-                contentPadding = PaddingValues(horizontal = Space.x3, vertical = Space.Zero),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = SilvrSize.ButtonHeightSmall)
-                    .semantics { contentDescription = "Looks and recipes" },
-            ) {
-                Text("Looks", style = MaterialTheme.typography.labelLarge)
-            }
-            IconButton(
-                onClick = {
-                    haptics?.tick()
-                    undo.removeLastOrNull()?.let { redo.add(committed); restore(it) }
-                },
-                enabled = undo.isNotEmpty(),
-                modifier = Modifier.semantics { contentDescription = "Undo" },
-                shapes = IconButtonDefaults.shapes(
-                    shape = SilvrShape.Full,
-                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                ),
-            ) {
-                Icon(
-                    painterResource(Symbol.Undo.res),
-                    contentDescription = null,
-                    tint = if (undo.isNotEmpty()) SilvrColors.onPhotoMatte else SilvrColors.onPhotoMatteVariant.copy(alpha = 0.38f),
-                )
-            }
-            IconButton(
-                onClick = {
-                    haptics?.tick()
-                    redo.removeLastOrNull()?.let { undo.add(committed); restore(it) }
-                },
-                enabled = redo.isNotEmpty(),
-                modifier = Modifier.semantics { contentDescription = "Redo" },
-                shapes = IconButtonDefaults.shapes(
-                    shape = SilvrShape.Full,
-                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                ),
-            ) {
-                Icon(
-                    painterResource(Symbol.Redo.res),
-                    contentDescription = null,
-                    tint = if (redo.isNotEmpty()) SilvrColors.onPhotoMatte else SilvrColors.onPhotoMatteVariant.copy(alpha = 0.38f),
-                )
-            }
-        }
-
-        Box(
+        Column(
             Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(SilvrColors.photoMatte)
-                .clipToBounds()
-                .semantics { contentDescription = "Photo. Pinch or double-tap to zoom, hold to compare without the film, swipe for the next or previous shot." }
-                .pointerInput(shot.id, pickingNeutral) {
-                    val swipeThreshold = (Space.x16 + Space.x8).toPx()
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        var panAccumX = 0f
-                        var panAccumY = 0f
-                        var transforming = false
-                        var swipingShot = false
-                        val holdJob = if (!pickingNeutral) {
-                            scope.launch {
-                                delay(250L)
-                                if (!transforming && !swipingShot) {
-                                    comparing = true
-                                    hint = false
-                                }
-                            }
-                        } else {
-                            null
+                .fillMaxSize()
+                .background(SilvrColors.photoMatte),
+        ) {
+            // Floating achromatic optical-glass top bar over the neutral darkroom matte.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(
+                        androidx.compose.foundation.layout.WindowInsets.statusBars
+                            .union(androidx.compose.foundation.layout.WindowInsets.displayCutout)
+                            .only(androidx.compose.foundation.layout.WindowInsetsSides.Top + androidx.compose.foundation.layout.WindowInsetsSides.Horizontal),
+                    )
+                    .padding(horizontal = Space.x3, vertical = Space.x2),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Space.x2),
+            ) {
+                app.silvr.ui.expressive.GlassTopIconButton(
+                    symbol = Symbol.ArrowBack,
+                    description = "Back",
+                    onClick = { leave(onBack) },
+                    neutralMatte = true,
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .glass(
+                            cornerRadius = SilvrGlass.CornerFull,
+                            tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                            appearance = SilvrGlass.StillAppearance,
+                        )
+                        .padding(horizontal = Space.x3, vertical = Space.x1),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            shortFilmOrPaperName(filmName),
+                            color = SilvrColors.onPhotoMatte,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                        val editorSubtitle = when {
+                            positive -> "Slide scan"
+                            paperName != null -> paperName
+                            else -> null
                         }
-                        try {
-                            do {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.count { it.pressed }
-                                if (pressed >= 2) {
-                                    holdJob?.cancel()
-                                    if (comparing) comparing = false
-                                    transforming = true
-                                    swipingShot = false
-                                    val zoomChange = event.calculateZoom()
-                                    val pan = event.calculatePan()
-                                    val centroid = event.calculateCentroid(useCurrent = false)
-                                    val oldScale = zoomScale.value
-                                    val nextScale = (oldScale * zoomChange).coerceIn(1f, 4f)
-                                    val scaleRatio = if (oldScale > 0f) nextScale / oldScale else 1f
-                                    val cx = size.width / 2f
-                                    val cy = size.height / 2f
-                                    val rawX = zoomOffsetX.value * scaleRatio + (centroid.x - cx) * (1f - scaleRatio) + pan.x
-                                    val rawY = zoomOffsetY.value * scaleRatio + (centroid.y - cy) * (1f - scaleRatio) + pan.y
-                                    val clamped = if (nextScale <= 1.01f) {
-                                        Offset.Zero
-                                    } else {
-                                        clampEditorPan(rawX, rawY, size.width.toFloat(), size.height.toFloat(), nextScale)
-                                    }
-                                    scope.launch {
-                                        zoomScale.snapTo(if (nextScale <= 1.01f) 1f else nextScale)
-                                        zoomOffsetX.snapTo(clamped.x)
-                                        zoomOffsetY.snapTo(clamped.y)
-                                    }
-                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                } else if (pressed == 1) {
-                                    val pan = event.calculatePan()
-                                    panAccumX += pan.x
-                                    panAccumY += pan.y
-                                    if (hypot(panAccumX, panAccumY) > viewConfiguration.touchSlop) {
-                                        holdJob?.cancel()
-                                        if (!comparing) {
-                                            if (zoomScale.value > 1.02f) {
-                                                transforming = true
-                                                val clamped = clampEditorPan(
-                                                    zoomOffsetX.value + pan.x,
-                                                    zoomOffsetY.value + pan.y,
-                                                    size.width.toFloat(),
-                                                    size.height.toFloat(),
-                                                    zoomScale.value,
-                                                )
-                                                scope.launch {
-                                                    zoomOffsetX.snapTo(clamped.x)
-                                                    zoomOffsetY.snapTo(clamped.y)
-                                                }
-                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                            } else if (!pickingNeutral && !transforming && abs(panAccumX) > abs(panAccumY) * 1.2f) {
-                                                swipingShot = true
-                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                            }
-                                        }
-                                    }
-                                }
-                            } while (event.changes.any { it.pressed })
-                            if (swipingShot && !transforming && zoomScale.value <= 1.02f && abs(panAccumX) > swipeThreshold) {
-                                leave { onSwitch(if (panAccumX < 0) 1 else -1) }
-                            }
-                        } finally {
-                            holdJob?.cancel()
-                            if (comparing) comparing = false
+                        if (editorSubtitle != null) {
+                            Text(
+                                editorSubtitle,
+                                color = SilvrColors.onPhotoMatteVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                }
-                .pointerInput(shot.id, pickingNeutral) {
-                    if (pickingNeutral) return@pointerInput
-                    detectTapGestures(
-                        onDoubleTap = { at ->
-                            val targetScale = if (zoomScale.value > 1.02f) 1f else 2.5f
-                            val cx = size.width / 2f
-                            val cy = size.height / 2f
-                            val targetOffset = if (targetScale <= 1f) {
-                                Offset.Zero
-                            } else {
-                                clampEditorPan(
-                                    (cx - at.x) * (targetScale - 1f),
-                                    (cy - at.y) * (targetScale - 1f),
-                                    size.width.toFloat(),
-                                    size.height.toFloat(),
-                                    targetScale,
-                                )
-                            }
-                            scope.launch { zoomScale.animateTo(targetScale, zoomSpatialSpec) }
-                            scope.launch { zoomOffsetX.animateTo(targetOffset.x, zoomSpatialSpec) }
-                            scope.launch { zoomOffsetY.animateTo(targetOffset.y, zoomSpatialSpec) }
-                        },
-                    )
-                }
-                .padding(horizontal = Space.x2, vertical = Space.x2),
-            contentAlignment = Alignment.Center,
-        ) {
-            val reference = cameraImage.takeIf { comparing }
-            val shown = reference ?: renderer.preview
-            if (shown != null) {
-                val zoomCrop = when {
-                    reference != null -> if (hasCameraJpeg) 1f else recipe.zoomCrop(true)
-                    else -> recipe.zoomCrop(raw)
                 }
                 Box(
                     Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = zoomScale.value
-                            scaleY = zoomScale.value
-                            translationX = zoomOffsetX.value
-                            translationY = zoomOffsetY.value
-                        },
+                        .heightIn(min = SilvrSize.TouchTarget)
+                        .clickable(
+                            role = androidx.compose.ui.semantics.Role.Button,
+                            onClick = {
+                                haptics?.tick()
+                                looksOpen = true
+                            },
+                        )
+                        .semantics { contentDescription = "Looks and recipes" },
                     contentAlignment = Alignment.Center,
                 ) {
-                    FramedPhoto(
-                        shown,
-                        recipe.aspect,
-                        recipe.border,
-                        filmId = recipe.film,
-                        straighten = if (reference != null) 0f else recipe.straighten,
-                        zoomCrop = zoomCrop,
-                        onTapPhoto = if (pickingNeutral) ::pickNeutral else null,
-                    )
+                    Box(
+                        Modifier
+                            .heightIn(min = SilvrSize.ButtonHeightSmall)
+                            .glass(
+                                cornerRadius = SilvrGlass.CornerFull,
+                                tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                                appearance = SilvrGlass.StillAppearance,
+                            )
+                            .padding(horizontal = Space.x3, vertical = Space.x2),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Looks", color = SilvrColors.onPhotoMatte, style = MaterialTheme.typography.labelLarge)
+                    }
                 }
-            } else {
-                DevelopIndicator()
-            }
-
-            // Floats over the bottom of the photo viewport so comparing / status changes never shift the photo.
-            androidx.compose.animation.AnimatedVisibility(
-                visible = statusPillText != null,
-                enter = fadeIn(statusFadeSpec),
-                exit = fadeOut(statusFadeSpec),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = Space.x2),
-            ) {
-                StatusPill(
-                    text = statusPillText ?: lastStatusText,
-                    tone = if (statusPillText != null) statusTone else lastStatusTone,
-                    announce = message != null,
+                app.silvr.ui.expressive.GlassTopIconButton(
+                    symbol = Symbol.Undo,
+                    description = "Undo",
+                    onClick = { undo.removeLastOrNull()?.let { redo.add(committed); restore(it) } },
+                    enabled = undo.isNotEmpty(),
+                    neutralMatte = true,
+                )
+                app.silvr.ui.expressive.GlassTopIconButton(
+                    symbol = Symbol.Redo,
+                    description = "Redo",
+                    onClick = { redo.removeLastOrNull()?.let { undo.add(committed); restore(it) } },
+                    enabled = redo.isNotEmpty(),
+                    neutralMatte = true,
                 )
             }
-        }
 
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(top = Space.x2, bottom = Space.x3),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(Space.x3),
-        ) {
-            AnimatedVisibility(
-                visible = panelOpen,
-                enter = panelEnter,
-                exit = panelExit,
-            ) {
-                EditorFloatingPanel(
-                    rendering = renderer.rendering,
-                    canReset = if (isStyleTab) filmChanged else tool?.isEdited() == true,
-                    resetDescription = when {
-                        isStyleTab -> "Back to ${catalog.profiles[info.recipe.film]?.name ?: info.recipe.film}"
-                        tool != null -> "Reset ${tool.label}"
-                        else -> "Reset"
-                    },
-                    onReset = {
-                        when {
-                            isStyleTab -> commit(recipe.switchFilm(info.recipe.film, keepBalance).copy(paper = info.recipe.paper))
-                            tool is Tool.Slide -> {
-                                tool.onChange(tool.default)
-                                tool.onDone()
-                            }
-                            tool is Tool.Choice -> tool.onPick(tool.defaultIndex)
-                            else -> Unit
-                        }
-                    },
-                    universalAutoEnabled = universalAutoEnabled,
-                    universalAutoActive = autoEditActive,
-                    universalAutoRunning = autoEditing,
-                    onToggleUniversalAuto = ::toggleUniversalAuto,
-                    toolActionLabel = toolActionLabel,
-                    toolActionEnabled = if (isStyleTab) advisorUi.canOpen else (autoAction != null && !autoEditing),
-                    toolActionActive = if (isStyleTab) advisorUi.adviseLedOn else slideTool?.actionActive == true,
-                    toolActionWarning = isStyleTab && advisorUi.passiveWarning != null,
-                    toolActionDescription = toolActionDescription,
-                    onToolAction = {
-                        if (isStyleTab) {
-                            if (advisorUi.canOpen) advisorOpen = true
-                        } else {
-                            autoAction?.invoke()
-                        }
-                    },
-                ) {
-                    val tabSlidePx = with(LocalDensity.current) { Space.x4.roundToPx() }
-                    val tabSpatial = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.fastSpatialSpec()
-                    AnimatedContent(
-                        targetState = tab,
-                        transitionSpec = {
-                            if (reducedMotion) {
-                                fadeIn(statusFadeSpec) togetherWith fadeOut(statusFadeSpec)
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(SilvrColors.photoMatte)
+                    .clipToBounds()
+                    .semantics { contentDescription = "Photo. Pinch or double-tap to zoom, hold to compare without the film, swipe for the next or previous shot." }
+                    .pointerInput(shot.id, pickingNeutral) {
+                        val swipeThreshold = (Space.x16 + Space.x8).toPx()
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var panAccumX = 0f
+                            var panAccumY = 0f
+                            var transforming = false
+                            var swipingShot = false
+                            val holdJob = if (!pickingNeutral) {
+                                scope.launch {
+                                    delay(250L)
+                                    if (!transforming && !swipingShot) {
+                                        comparing = true
+                                        hint = false
+                                    }
+                                }
                             } else {
-                                val forward = targetState.ordinal > initialState.ordinal
-                                (slideInHorizontally(tabSpatial) { if (forward) tabSlidePx else -tabSlidePx } + fadeIn(statusFadeSpec)) togetherWith
-                                    (slideOutHorizontally(tabSpatial) { if (forward) -tabSlidePx else tabSlidePx } + fadeOut(statusFadeSpec))
+                                null
+                            }
+                            try {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.count { it.pressed }
+                                    if (pressed >= 2) {
+                                        holdJob?.cancel()
+                                        if (comparing) comparing = false
+                                        transforming = true
+                                        swipingShot = false
+                                        val zoomChange = event.calculateZoom()
+                                        val pan = event.calculatePan()
+                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                        val oldScale = zoomScale.value
+                                        val nextScale = (oldScale * zoomChange).coerceIn(1f, 4f)
+                                        val scaleRatio = if (oldScale > 0f) nextScale / oldScale else 1f
+                                        val cx = size.width / 2f
+                                        val cy = size.height / 2f
+                                        val rawX = zoomOffsetX.value * scaleRatio + (centroid.x - cx) * (1f - scaleRatio) + pan.x
+                                        val rawY = zoomOffsetY.value * scaleRatio + (centroid.y - cy) * (1f - scaleRatio) + pan.y
+                                        val clamped = if (nextScale <= 1.01f) {
+                                            Offset.Zero
+                                        } else {
+                                            clampEditorPan(rawX, rawY, size.width.toFloat(), size.height.toFloat(), nextScale)
+                                        }
+                                        scope.launch {
+                                            zoomScale.snapTo(if (nextScale <= 1.01f) 1f else nextScale)
+                                            zoomOffsetX.snapTo(clamped.x)
+                                            zoomOffsetY.snapTo(clamped.y)
+                                        }
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    } else if (pressed == 1) {
+                                        val pan = event.calculatePan()
+                                        panAccumX += pan.x
+                                        panAccumY += pan.y
+                                        if (hypot(panAccumX, panAccumY) > viewConfiguration.touchSlop) {
+                                            holdJob?.cancel()
+                                            if (!comparing) {
+                                                if (zoomScale.value > 1.02f) {
+                                                    transforming = true
+                                                    val clamped = clampEditorPan(
+                                                        zoomOffsetX.value + pan.x,
+                                                        zoomOffsetY.value + pan.y,
+                                                        size.width.toFloat(),
+                                                        size.height.toFloat(),
+                                                        zoomScale.value,
+                                                    )
+                                                    scope.launch {
+                                                        zoomOffsetX.snapTo(clamped.x)
+                                                        zoomOffsetY.snapTo(clamped.y)
+                                                    }
+                                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                } else if (!pickingNeutral && !transforming && abs(panAccumX) > abs(panAccumY) * 1.2f) {
+                                                    swipingShot = true
+                                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                                if (swipingShot && !transforming && zoomScale.value <= 1.02f && abs(panAccumX) > swipeThreshold) {
+                                    leave { onSwitch(if (panAccumX < 0) 1 else -1) }
+                                }
+                            } finally {
+                                holdJob?.cancel()
+                                if (comparing) comparing = false
+                            }
+                        }
+                    }
+                    .pointerInput(shot.id, pickingNeutral) {
+                        if (pickingNeutral) return@pointerInput
+                        detectTapGestures(
+                            onDoubleTap = { at ->
+                                val targetScale = if (zoomScale.value > 1.02f) 1f else 2.5f
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val targetOffset = if (targetScale <= 1f) {
+                                    Offset.Zero
+                                } else {
+                                    clampEditorPan(
+                                        (cx - at.x) * (targetScale - 1f),
+                                        (cy - at.y) * (targetScale - 1f),
+                                        size.width.toFloat(),
+                                        size.height.toFloat(),
+                                        targetScale,
+                                    )
+                                }
+                                scope.launch { zoomScale.animateTo(targetScale, zoomSpatialSpec) }
+                                scope.launch { zoomOffsetX.animateTo(targetOffset.x, zoomSpatialSpec) }
+                                scope.launch { zoomOffsetY.animateTo(targetOffset.y, zoomSpatialSpec) }
+                            },
+                        )
+                    }
+                    .padding(horizontal = Space.x2, vertical = Space.x2),
+                contentAlignment = Alignment.Center,
+            ) {
+                val reference = cameraImage.takeIf { comparing }
+                val shown = reference ?: renderer.preview
+                if (shown != null) {
+                    val zoomCrop = when {
+                        reference != null -> if (hasCameraJpeg) 1f else recipe.zoomCrop(true)
+                        else -> recipe.zoomCrop(raw)
+                    }
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomScale.value
+                                scaleY = zoomScale.value
+                                translationX = zoomOffsetX.value
+                                translationY = zoomOffsetY.value
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        FramedPhoto(
+                            shown,
+                            recipe.aspect,
+                            recipe.border,
+                            filmId = recipe.film,
+                            straighten = if (reference != null) 0f else recipe.straighten,
+                            zoomCrop = zoomCrop,
+                            onTapPhoto = if (pickingNeutral) ::pickNeutral else null,
+                        )
+                    }
+                } else {
+                    DevelopIndicator()
+                }
+
+                // Floating optical-glass status pill over the bottom of the photo viewport.
+                app.silvr.ui.expressive.GlassReveal(
+                    visible = statusPillText != null,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = Space.x2),
+                ) {
+                    StatusPill(
+                        text = statusPillText ?: lastStatusText,
+                        tone = if (statusPillText != null) statusTone else lastStatusTone,
+                        announce = message != null,
+                        neutralMatte = true,
+                    )
+                }
+            }
+
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(top = Space.x2, bottom = Space.x3),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Space.x3),
+            ) {
+                app.silvr.ui.expressive.GlassReveal(
+                    visible = panelOpen,
+                ) {
+                    EditorFloatingPanel(
+                        rendering = renderer.rendering,
+                        canReset = if (isStyleTab) filmChanged else tool?.isEdited() == true,
+                        resetDescription = when {
+                            isStyleTab -> "Back to ${catalog.profiles[info.recipe.film]?.name ?: info.recipe.film}"
+                            tool != null -> "Reset ${tool.label}"
+                            else -> "Reset"
+                        },
+                        onReset = {
+                            when {
+                                isStyleTab -> commit(recipe.switchFilm(info.recipe.film, keepBalance).copy(paper = info.recipe.paper))
+                                tool is Tool.Slide -> {
+                                    tool.onChange(tool.default)
+                                    tool.onDone()
+                                }
+                                tool is Tool.Choice -> tool.onPick(tool.defaultIndex)
+                                else -> Unit
                             }
                         },
-                        label = "editorTabWorkspace",
-                    ) { activeTab ->
-                        Column(verticalArrangement = Arrangement.spacedBy(Space.x2)) {
-                            if (activeTab == EditTab.Style) {
-                                FilmWorkspaceHeader(
-                                    group = group,
-                                    onGroup = { group = it },
-                                    film = catalog.profiles[recipe.film],
-                                    filmId = recipe.film,
-                                    paperName = paperName,
-                                    paperChosen = recipe.paper != null,
-                                    onPaper = if (!positive && papers.isNotEmpty()) ({ paperOpen = true }) else null,
-                                    keepBalance = keepBalance,
-                                    onToggleKeep = { keepBalance = !keepBalance },
-                                )
-                                FilmStrip(
-                                    stocks = stocks,
-                                    current = recipe.film,
-                                    thumbnail = { renderer.thumbnails[it] },
-                                    generation = renderer.thumbGeneration,
-                                    onVisible = renderer::thumbnail,
-                                    onPick = { commit(recipe.switchFilm(it, keepBalance)) },
-                                    recommendedIds = advisorUi.recommendedIds,
-                                )
+                        universalAutoEnabled = universalAutoEnabled,
+                        universalAutoActive = autoEditActive,
+                        universalAutoRunning = autoEditing,
+                        onToggleUniversalAuto = ::toggleUniversalAuto,
+                        toolActionLabel = toolActionLabel,
+                        toolActionEnabled = if (isStyleTab) advisorUi.canOpen else (autoAction != null && !autoEditing),
+                        toolActionActive = if (isStyleTab) advisorUi.adviseLedOn else slideTool?.actionActive == true,
+                        toolActionWarning = isStyleTab && advisorUi.passiveWarning != null,
+                        toolActionDescription = toolActionDescription,
+                        onToolAction = {
+                            if (isStyleTab) {
+                                if (advisorUi.canOpen) advisorOpen = true
                             } else {
-                                val tabTools = when (activeTab) {
-                                    EditTab.Style -> emptyList()
-                                    EditTab.Adjust -> adjustTools
-                                    EditTab.Effects -> effectsTools
-                                    EditTab.Crop -> cropTools
+                                autoAction?.invoke()
+                            }
+                        },
+                    ) {
+                        val tabSlidePx = with(LocalDensity.current) { Space.x4.roundToPx() }
+                        val tabSpatial = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.fastSpatialSpec()
+                        AnimatedContent(
+                            targetState = tab,
+                            transitionSpec = {
+                                if (reducedMotion) {
+                                    fadeIn(statusFadeSpec) togetherWith fadeOut(statusFadeSpec)
+                                } else {
+                                    val forward = targetState.ordinal > initialState.ordinal
+                                    (slideInHorizontally(tabSpatial) { if (forward) tabSlidePx else -tabSlidePx } + fadeIn(statusFadeSpec)) togetherWith
+                                        (slideOutHorizontally(tabSpatial) { if (forward) -tabSlidePx else tabSlidePx } + fadeOut(statusFadeSpec))
                                 }
-                                val tabTool = tabTools.firstOrNull { it.key == toolMode }
-                                    ?: tabTools.firstOrNull { it is Tool.Slide }
-                                    ?: tabTools.firstOrNull()
-                                ToolChipRow(tabTools, tabTool, ::pickTool)
-                                ToolControlArea(tabTool)
+                            },
+                            label = "editorTabWorkspace",
+                        ) { activeTab ->
+                            Column(verticalArrangement = Arrangement.spacedBy(Space.x2)) {
+                                if (activeTab == EditTab.Style) {
+                                    FilmWorkspaceHeader(
+                                        group = group,
+                                        onGroup = { group = it },
+                                        film = catalog.profiles[recipe.film],
+                                        filmId = recipe.film,
+                                        paperName = paperName,
+                                        paperChosen = recipe.paper != null,
+                                        onPaper = if (!positive && papers.isNotEmpty()) ({ paperOpen = true }) else null,
+                                        keepBalance = keepBalance,
+                                        onToggleKeep = { keepBalance = !keepBalance },
+                                    )
+                                    FilmStrip(
+                                        stocks = stocks,
+                                        current = recipe.film,
+                                        thumbnail = { renderer.thumbnails[it] },
+                                        generation = renderer.thumbGeneration,
+                                        onVisible = renderer::thumbnail,
+                                        onPick = { commit(recipe.switchFilm(it, keepBalance)) },
+                                        recommendedIds = advisorUi.recommendedIds,
+                                    )
+                                } else {
+                                    val tabTools = when (activeTab) {
+                                        EditTab.Style -> emptyList()
+                                        EditTab.Adjust -> adjustTools
+                                        EditTab.Effects -> effectsTools
+                                        EditTab.Crop -> cropTools
+                                    }
+                                    val tabTool = tabTools.firstOrNull { it.key == toolMode }
+                                        ?: tabTools.firstOrNull { it is Tool.Slide }
+                                        ?: tabTools.firstOrNull()
+                                    ToolChipRow(tabTools, tabTool, ::pickTool)
+                                    ToolControlArea(tabTool)
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            SilvrFloatingToolbar(
-                items = EditTab.entries.map { entry ->
-                    val symbol = when (entry) {
-                        EditTab.Style -> Symbol.FilmRoll
-                        EditTab.Adjust -> Symbol.Edit
-                        EditTab.Effects -> Symbol.Grain
-                        EditTab.Crop -> Symbol.Crop
-                    }
-                    ToolbarItem(
-                        symbol = symbol,
-                        label = entry.label,
-                        selected = entry == tab,
-                        onClick = {
-                            haptics?.selection()
-                            if (entry == tab) {
-                                panelOpen = !panelOpen
-                            } else {
-                                tab = entry
-                                toolMode = null
-                                pickingNeutral = false
-                                panelOpen = true
-                            }
-                        },
-                    )
-                },
-                primary = ToolbarItem(
-                    symbol = Symbol.Check,
-                    label = if (unsaved) "Save the photo" else "Save the photo again",
-                    onClick = { save() },
-                    emphasized = unsaved,
-                ),
-            )
+                SilvrFloatingToolbar(
+                    neutralMatte = true,
+                    items = EditTab.entries.map { entry ->
+                        val symbol = when (entry) {
+                            EditTab.Style -> Symbol.FilmRoll
+                            EditTab.Adjust -> Symbol.Edit
+                            EditTab.Effects -> Symbol.Grain
+                            EditTab.Crop -> Symbol.Crop
+                        }
+                        ToolbarItem(
+                            symbol = symbol,
+                            label = entry.label,
+                            selected = entry == tab,
+                            onClick = {
+                                haptics?.selection()
+                                if (entry == tab) {
+                                    panelOpen = !panelOpen
+                                } else {
+                                    tab = entry
+                                    toolMode = null
+                                    pickingNeutral = false
+                                    panelOpen = true
+                                }
+                            },
+                        )
+                    },
+                    primary = ToolbarItem(
+                        symbol = Symbol.Check,
+                        label = if (unsaved) "Save the photo" else "Save the photo again",
+                        onClick = { save() },
+                        emphasized = unsaved,
+                    ),
+                )
+            }
         }
     }
 

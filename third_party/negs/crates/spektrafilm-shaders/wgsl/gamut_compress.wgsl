@@ -33,11 +33,19 @@ struct Params {
     xyz2rgb_r2: vec4<f32>,
     // CAM16 D_RGB (xyz) and A_w (w) for the output whitepoint.
     cam16_white: vec4<f32>,
+    // Optional fused glare_apply (applied before gamut compression when
+    // glare_stride != 0): rgb += glare_amount[idx * glare_stride] * glare_offset.xyz.
+    glare_offset: vec4<f32>,
+    glare_stride: u32,
+    _glare_pad0: u32,
+    _glare_pad1: u32,
+    _glare_pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> cmax: array<f32>;       // [n_l*n_h]
-@group(0) @binding(2) var<storage, read_write> img: array<f32>;  // [H*W*3]
+@group(0) @binding(1) var<storage, read> cmax: array<f32>;         // [n_l*n_h]
+@group(0) @binding(2) var<storage, read_write> img: array<f32>;    // [H*W*3]
+@group(0) @binding(3) var<storage, read> glare_amount: array<f32>; // [H*W*stride] or [1]
 
 const PI: f32 = 3.141592653589793;
 
@@ -318,7 +326,15 @@ fn main(
         return;
     }
     let base = pixel_idx * 3u;
-    let rgb = vec3<f32>(img[base], img[base + 1u], img[base + 2u]);
+    var rgb = vec3<f32>(img[base], img[base + 1u], img[base + 2u]);
+    if params.glare_stride != 0u {
+        let g = glare_amount[pixel_idx * params.glare_stride];
+        rgb = vec3<f32>(
+            rgb.x + g * params.glare_offset.x,
+            rgb.y + g * params.glare_offset.y,
+            rgb.z + g * params.glare_offset.z,
+        );
+    }
     var out: vec3<f32>;
     if params.mode == 0u {
         out = compress_aces_rgc(rgb);

@@ -207,6 +207,12 @@ pub trait ComputeBackend: MaybeSendSync {
         0
     }
 
+    /// Silvr: drop pooled render scratch buffers (e.g. when a clip finishes
+    /// developing or tiled export starts) and return the bytes they held.
+    fn release_image_pool(&self) -> u64 {
+        0
+    }
+
     /// True for f32 GPU backends where effects may trade exactness for
     /// speed (the diffusion filter uses a downsampled sum-of-Gaussians
     /// instead of the exact FFT convolution). CPU keeps the exact path.

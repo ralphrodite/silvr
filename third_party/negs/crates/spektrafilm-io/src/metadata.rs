@@ -60,6 +60,10 @@ pub struct ImageMetadata {
     pub exif: Exif,
     /// Values of [`EXTRA_EXIF_TAGS`] found in the source, by tag number.
     pub extra: BTreeMap<u16, Value>,
+    /// Optional EXIF `ImageDescription` written into IFD0 (tag 0x010E).
+    pub image_description: Option<String>,
+    /// Optional EXIF `Software` override written into IFD0 (defaults to [`SOFTWARE`]).
+    pub software: Option<String>,
 }
 
 impl ImageMetadata {
@@ -74,6 +78,8 @@ impl ImageMetadata {
             && self.model.is_none()
             && exif == Exif::default()
             && self.extra.is_empty()
+            && self.image_description.is_none()
+            && self.software.is_none()
     }
 
     /// Serialise as a standalone EXIF block (a TIFF header followed by
@@ -81,7 +87,7 @@ impl ImageMetadata {
     /// the payload of a JPEG `APP1 Exif` segment (without the
     /// `Exif\0\0` prefix) and of a PNG `eXIf` chunk. `width`/`height` are
     /// the dimensions of the exported image. `Software` is set to
-    /// [`SOFTWARE`].
+    /// [`SOFTWARE`] unless overridden by [`Self::software`].
     pub fn to_exif_blob(&self, width: u32, height: u32) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut tiff = TiffWriter::new(Cursor::new(&mut buf)).map_err(tiff_err)?;
@@ -119,6 +125,9 @@ impl ImageMetadata {
         raw_meta
             .write_exif_tags(tiff, root, &mut exif_ifd)
             .map_err(tiff_err)?;
+        if let Some(desc) = self.image_description.as_deref().filter(|s| !s.is_empty()) {
+            root.add_tag(ExifTag::ImageDescription, desc);
+        }
         if let Some(make) = &self.make {
             root.add_tag(ExifTag::Make, make.as_str());
         }
@@ -128,7 +137,8 @@ impl ImageMetadata {
         root.add_tag(TiffCommonTag::XResolution, Rational::new(EXPORT_DPI, 1));
         root.add_tag(TiffCommonTag::YResolution, Rational::new(EXPORT_DPI, 1));
         root.add_tag(TiffCommonTag::ResolutionUnit, 2u16);
-        root.add_tag(ExifTag::Software, SOFTWARE);
+        let software = self.software.as_deref().filter(|s| !s.is_empty()).unwrap_or(SOFTWARE);
+        root.add_tag(ExifTag::Software, software);
         for (&tag, value) in &self.extra {
             exif_ifd.add_untyped_tag(tag, value.clone());
         }
@@ -258,6 +268,8 @@ fn read_metadata_bytes_impl(bytes: &[u8]) -> Option<ImageMetadata> {
             model,
             exif: raw.exif,
             extra: container.extra,
+            image_description: None,
+            software: None,
         });
     }
     raw_container_metadata(bytes)
@@ -325,6 +337,8 @@ fn read_raw_metadata_src(src: &rawler::rawsource::RawSource) -> Option<ImageMeta
         model,
         exif: raw.exif,
         extra: container.extra,
+        image_description: None,
+        software: None,
     })
 }
 
@@ -371,5 +385,7 @@ fn parse_tiff_metadata<R: Read + Seek>(reader: &mut R) -> Option<ImageMetadata> 
         model: ascii(ExifTag::Model),
         exif,
         extra,
+        image_description: None,
+        software: None,
     })
 }

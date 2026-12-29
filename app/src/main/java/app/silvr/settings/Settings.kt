@@ -98,6 +98,8 @@ data class SilvrSettings(
     val videoSound: Boolean = true,
     /** Locked Kelvin white balance for video mode, or null for automatic (Lab) balance. */
     val videoWbKelvin: Int? = null,
+    /** Disables live liquid-glass refraction and blur in favour of high-contrast smoked surfaces. */
+    val reduceGlassEffects: Boolean = false,
 )
 
 private val Context.store by preferencesDataStore("silvr")
@@ -144,6 +146,7 @@ class SettingsStore(private val context: Context) {
             val videoGate = stringPreferencesKey("video_gate")
             val videoSound = booleanPreferencesKey("video_sound")
             val videoWbKelvin = intPreferencesKey("video_wb_kelvin")
+            val reduceGlassEffects = booleanPreferencesKey("reduce_glass_effects")
             /** Set once settings are written after the default frame became 3:2. */
             val frameDefault32 = booleanPreferencesKey("frame_default_3_2")
         }
@@ -181,6 +184,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.videoGate] = s.videoGate.name
             p[Keys.videoSound] = s.videoSound
             if (s.videoWbKelvin != null) p[Keys.videoWbKelvin] = s.videoWbKelvin else p.remove(Keys.videoWbKelvin)
+            p[Keys.reduceGlassEffects] = s.reduceGlassEffects
         }
 
         internal fun read(p: Preferences) = SilvrSettings(
@@ -219,6 +223,7 @@ class SettingsStore(private val context: Context) {
             videoGate = enumOr(p[Keys.videoGate], VideoGate.Super35),
             videoSound = p[Keys.videoSound] ?: true,
             videoWbKelvin = p[Keys.videoWbKelvin],
+            reduceGlassEffects = p[Keys.reduceGlassEffects] ?: false,
         )
 
         /**

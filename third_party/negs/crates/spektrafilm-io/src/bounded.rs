@@ -93,8 +93,12 @@ pub(crate) fn load_raw_path_kept(
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
         Err(e) => anyhow::bail!("RAW decode failed: {e:?}"),
     };
-    let profile = if libraw.is_none() { crate::lens::read_profile_from(&src) } else { None };
-    let gain_maps = if libraw.is_none() { crate::gain_map::read_from(&src) } else { Vec::new() };
+    let (profile, gain_maps, dng_orientation) = if libraw.is_none() {
+        let side = crate::lens::read_side_data_from(&src);
+        (side.profile, side.raw_gain_maps, side.orientation)
+    } else {
+        (None, Vec::new(), None)
+    };
     let (decoder, orientation) = match libraw {
         #[cfg(all(feature = "libraw", not(target_arch = "wasm32")))]
         Some(Some(orientation)) => (crate::libraw::NAME, orientation),
@@ -102,7 +106,7 @@ pub(crate) fn load_raw_path_kept(
         Some(None) => (crate::libraw::NAME, crate::raw_exif_orientation(&src, &params)),
         #[cfg(not(all(feature = "libraw", not(target_arch = "wasm32"))))]
         Some(_) => unreachable!(),
-        None => ("rawler", crate::raw_exif_orientation(&src, &params)),
+        None => ("rawler", dng_orientation.unwrap_or_else(|| crate::raw_exif_orientation(&src, &params))),
     };
     // Release the file source before allocating sensor/band buffers.
     drop(src);

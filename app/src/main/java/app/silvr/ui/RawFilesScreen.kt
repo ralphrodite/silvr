@@ -36,10 +36,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -233,205 +231,220 @@ internal fun RawFilesContent(
     val scheme = MaterialTheme.colorScheme
     val reducedMotion = rememberReducedMotion()
 
-    SilvrScreen(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            SilvrCollapsingTopBar(
-                title = if (selecting) "${chosen.size} selected" else "RAW archive",
-                subtitle = if (entries == null) "Measuring…" else "$countShown ${if (selecting) "selected" else "DNG"} · ${formatBytes(bytesShown)}",
-                onBack = onBack,
-                scrollBehavior = scrollBehavior,
-            ) {
-                TextButton(
-                    onClick = onToggleSelecting,
-                    enabled = all.isNotEmpty(),
-                    shapes = ButtonDefaults.shapes(
-                        shape = SilvrShape.Full,
-                        pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                    ),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = SilvrSize.TouchTarget)
-                        .semantics { contentDescription = if (selecting) "Stop selecting" else "Select RAWs" },
-                ) {
-                    Text(if (selecting) "Done" else "Select", style = MaterialTheme.typography.labelLarge)
-                }
-            }
-        },
-        bottomBar = {
-            if (selecting) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = scheme.surfaceContainerLow,
+    app.silvr.glass.GlassScope(
+        modifier = Modifier.fillMaxSize(),
+        appearance = SilvrGlass.StillAppearance,
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            SilvrScreen(
+                modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+                topBar = {
+                    SilvrCollapsingTopBar(
+                        title = if (selecting) "${chosen.size} selected" else "RAW archive",
+                        subtitle = if (entries == null) "Measuring…" else "$countShown ${if (selecting) "selected" else "DNG"} · ${formatBytes(bytesShown)}",
+                        onBack = onBack,
+                        scrollBehavior = scrollBehavior,
+                    ) {
+                        TextButton(
+                            onClick = onToggleSelecting,
+                            enabled = all.isNotEmpty(),
+                            shapes = ButtonDefaults.shapes(
+                                shape = SilvrShape.Full,
+                                pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                            ),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = SilvrSize.TouchTarget)
+                                .semantics { contentDescription = if (selecting) "Stop selecting" else "Select RAWs" },
+                        ) {
+                            Text(if (selecting) "Done" else "Select", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                },
+            ) { innerPadding ->
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
                 ) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
+                            .padding(horizontal = Space.x4, vertical = Space.x2),
+                        verticalArrangement = Arrangement.spacedBy(Space.x2),
                     ) {
-                        HorizontalDivider(thickness = Space.Hairline, color = scheme.outlineVariant)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = Space.x4, vertical = Space.x2),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Space.x2),
-                        ) {
-                            TextButton(
-                                onClick = { onToggle(shown.map { it.shot.id }, !allShown) },
-                                enabled = shown.isNotEmpty(),
-                                shapes = ButtonDefaults.shapes(
-                                    shape = SilvrShape.Full,
-                                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                                ),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = SilvrSize.TouchTarget)
-                                    .semantics { contentDescription = if (allShown) "Deselect all" else "Select all shown" },
-                            ) {
-                                Text(if (allShown) "None" else "Select all", style = MaterialTheme.typography.labelLarge)
+                        if (entries == null) {
+                            SilvrWavyLinearProgress()
+                        } else if (totalBytes > 0L) {
+                            val activeBytes = when {
+                                selecting -> bytesShown
+                                filter == RawFilter.All -> all.filter { now - it.takenAt > Roll.OLD_RAW_MS || it.developed == null }.sumOf { it.rawBytes }
+                                else -> bytesShown
                             }
-                            Spacer(Modifier.weight(1f))
-                            SilvrDestructiveButton(
-                                label = "Purge",
-                                onClick = onPurgeClick,
-                                enabled = chosen.isNotEmpty(),
-                                contentDescription = "Purge selected RAW files",
-                            )
+                            if (activeBytes > 0L) {
+                                val activeShare = (activeBytes.toFloat() / totalBytes).coerceIn(0.08f, 1f)
+                                SilvrWavyLinearProgress(
+                                    progress = { activeShare },
+                                    color = if (statusWarn) SilvrColors.live else scheme.primary,
+                                )
+                            }
                         }
-                    }
-                }
-            }
-        },
-    ) { innerPadding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Space.x4, vertical = Space.x2),
-                verticalArrangement = Arrangement.spacedBy(Space.x2),
-            ) {
-                if (entries == null) {
-                    SilvrWavyLinearProgress()
-                } else if (totalBytes > 0L) {
-                    val activeBytes = when {
-                        selecting -> bytesShown
-                        filter == RawFilter.All -> all.filter { now - it.takenAt > Roll.OLD_RAW_MS || it.developed == null }.sumOf { it.rawBytes }
-                        else -> bytesShown
-                    }
-                    if (activeBytes > 0L) {
-                        val activeShare = (activeBytes.toFloat() / totalBytes).coerceIn(0.08f, 1f)
-                        SilvrWavyLinearProgress(
-                            progress = { activeShare },
-                            color = if (statusWarn) SilvrColors.live else scheme.primary,
+                        ConnectedChoice(
+                            options = RawFilter.entries,
+                            selected = filter,
+                            label = { it.label },
+                            onSelect = onFilter,
+                            description = "Show",
                         )
-                    }
-                }
-                ConnectedChoice(
-                    options = RawFilter.entries,
-                    selected = filter,
-                    label = { it.label },
-                    onSelect = onFilter,
-                    description = "Show",
-                )
-                Text(
-                    statusText,
-                    color = if (statusWarn) SilvrColors.live else scheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-
-            val reducedMotion = rememberReducedMotion()
-            val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
-            AnimatedContent(
-                targetState = when {
-                    entries == null -> 0
-                    shown.isEmpty() -> 1
-                    else -> 2
-                },
-                modifier = Modifier.weight(1f),
-                transitionSpec = { fadeIn(fadeSpec) togetherWith fadeOut(fadeSpec) },
-                label = "rawArchiveState",
-            ) { state ->
-            when (state) {
-                0 -> Unit
-                1 -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(
-                        Modifier.padding(Space.x6),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(Space.x4),
-                    ) {
-                        HeroBadge(symbol = Symbol.Raw)
                         Text(
-                            if (all.isEmpty()) {
-                                "No RAWs kept. Shots keep their DNG here so you can develop them again; gallery photos are never touched."
-                            } else {
-                                "No RAWs match this filter."
-                            },
-                            color = scheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyLarge,
-                            textAlign = TextAlign.Center,
+                            statusText,
+                            color = if (statusWarn) SilvrColors.live else scheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                }
-                else -> LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(horizontal = Space.x2, vertical = Space.x2),
-                    horizontalArrangement = Arrangement.spacedBy(Space.x2),
-                    verticalArrangement = Arrangement.spacedBy(Space.x2),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    days.forEach { (day, items) ->
-                        item(key = "day-$day", span = { GridItemSpan(maxLineSpan) }) {
-                            val label = formatDayLabel(items.first().takenAt, now)
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .animateItem()
-                                    .padding(horizontal = Space.x2, vertical = Space.x1),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(Space.x2),
-                            ) {
+
+                    val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
+                    AnimatedContent(
+                        targetState = when {
+                            entries == null -> 0
+                            shown.isEmpty() -> 1
+                            else -> 2
+                        },
+                        modifier = Modifier.weight(1f),
+                        transitionSpec = { fadeIn(fadeSpec) togetherWith fadeOut(fadeSpec) },
+                        label = "rawArchiveState",
+                    ) { state ->
+                        when (state) {
+                            0 -> Unit
+                            1 -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Column(
-                                    Modifier
-                                        .weight(1f)
-                                        .semantics(mergeDescendants = true) { heading() },
+                                    Modifier.padding(Space.x6),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(Space.x4),
                                 ) {
-                                    Text(label, color = scheme.onSurface, style = MaterialTheme.typography.titleSmall)
+                                    HeroBadge(symbol = Symbol.Raw)
                                     Text(
-                                        "${items.size} RAW${if (items.size == 1) "" else "s"} · ${formatBytes(items.sumOf { it.rawBytes })}",
+                                        if (all.isEmpty()) {
+                                            "No RAWs kept. Shots keep their DNG here so you can develop them again; gallery photos are never touched."
+                                        } else {
+                                            "No RAWs match this filter."
+                                        },
                                         color = scheme.onSurfaceVariant,
-                                        style = Silvr.tabular.small,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        textAlign = TextAlign.Center,
                                     )
                                 }
-                                if (selecting) {
-                                    val ids = items.map { it.shot.id }
-                                    val whole = ids.all { it in selected }
-                                    TextButton(
-                                        onClick = { onToggle(ids, !whole) },
-                                        modifier = Modifier
-                                            .defaultMinSize(minHeight = SilvrSize.TouchTarget)
-                                            .semantics {
-                                                contentDescription = if (whole) "Deselect $label" else "Select all of $label"
-                                            },
-                                    ) {
-                                        Text(if (whole) "None" else "All", style = MaterialTheme.typography.labelMedium)
+                            }
+                            else -> LazyVerticalGrid(
+                                columns = GridCells.Fixed(3),
+                                contentPadding = PaddingValues(
+                                    start = Space.x2,
+                                    end = Space.x2,
+                                    top = Space.x2,
+                                    bottom = if (selecting) SilvrSize.FloatingToolbarClearance else Space.x6,
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(Space.x2),
+                                verticalArrangement = Arrangement.spacedBy(Space.x2),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                days.forEach { (day, items) ->
+                                    item(key = "day-$day", span = { GridItemSpan(maxLineSpan) }) {
+                                        val label = formatDayLabel(items.first().takenAt, now)
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .animateItem()
+                                                .padding(horizontal = Space.x2, vertical = Space.x1),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(Space.x2),
+                                        ) {
+                                            Column(
+                                                Modifier
+                                                    .weight(1f)
+                                                    .semantics(mergeDescendants = true) { heading() },
+                                            ) {
+                                                Text(label, color = scheme.onSurface, style = MaterialTheme.typography.titleSmall)
+                                                Text(
+                                                    "${items.size} RAW${if (items.size == 1) "" else "s"} · ${formatBytes(items.sumOf { it.rawBytes })}",
+                                                    color = scheme.onSurfaceVariant,
+                                                    style = Silvr.tabular.small,
+                                                )
+                                            }
+                                            if (selecting) {
+                                                val ids = items.map { it.shot.id }
+                                                val whole = ids.all { it in selected }
+                                                TextButton(
+                                                    onClick = { onToggle(ids, !whole) },
+                                                    modifier = Modifier
+                                                        .defaultMinSize(minHeight = SilvrSize.TouchTarget)
+                                                        .semantics {
+                                                            contentDescription = if (whole) "Deselect $label" else "Select all of $label"
+                                                        },
+                                                ) {
+                                                    Text(if (whole) "None" else "All", style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    items(items, key = { it.shot.id }) { entry ->
+                                        val on = entry.shot.id in selected
+                                        val thumb = thumbnailFor(entry)
+                                        Box(Modifier.animateItem()) {
+                                            RawTile(entry, thumb, selecting, on, now) { onToggle(listOf(entry.shot.id), !on) }
+                                        }
                                     }
                                 }
                             }
                         }
-                        items(items, key = { it.shot.id }) { entry ->
-                            val on = entry.shot.id in selected
-                            val thumb = thumbnailFor(entry)
-                            Box(Modifier.animateItem()) {
-                                RawTile(entry, thumb, selecting, on, now) { onToggle(listOf(entry.shot.id), !on) }
-                            }
-                        }
                     }
                 }
             }
+
+            // Floating optical-glass selection bar while purging RAWs.
+            app.silvr.ui.expressive.GlassReveal(
+                visible = selecting,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .padding(horizontal = Space.x4, vertical = Space.x3),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .glass(
+                            cornerRadius = SilvrGlass.CornerFull,
+                            tint = scheme.surfaceContainerHigh.copy(alpha = SilvrGlass.TintAlphaPhoto),
+                            appearance = SilvrGlass.ToolbarAppearance,
+                        ),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Space.x4, vertical = Space.x2),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Space.x2),
+                    ) {
+                        TextButton(
+                            onClick = { onToggle(shown.map { it.shot.id }, !allShown) },
+                            enabled = shown.isNotEmpty(),
+                            shapes = ButtonDefaults.shapes(
+                                shape = SilvrShape.Full,
+                                pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                            ),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = SilvrSize.TouchTarget)
+                                .semantics { contentDescription = if (allShown) "Deselect all" else "Select all shown" },
+                        ) {
+                            Text(if (allShown) "None" else "Select all", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        SilvrDestructiveButton(
+                            label = "Purge",
+                            onClick = onPurgeClick,
+                            enabled = chosen.isNotEmpty(),
+                            contentDescription = "Purge selected RAW files",
+                        )
+                    }
+                }
             }
         }
     }

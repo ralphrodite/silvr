@@ -221,12 +221,14 @@ class NegsEngine(private val context: Context) {
         crop: JSONObject? = null,
         border: String? = null,
         colorSpace: String = "sRGB",
+        imageDescription: String? = null,
+        software: String? = null,
     ): File {
         val args = JSONObject()
             .put("render_id", renderId)
             .put("output", output.absolutePath)
             .put("crop_after_post", true)
-            .put("save_options", JSONObject().put("jpeg_quality", jpegQuality).put("copy_metadata", true).put("color_space", colorSpace))
+            .put("save_options", buildSaveOptionsJson(jpegQuality, colorSpace, imageDescription, software))
         if (crop != null) args.put("crop", crop)
         if (border != null) args.put("border", border)
         request("save", args)
@@ -413,8 +415,10 @@ class NegsEngine(private val context: Context) {
         val command = listOf(executable.absolutePath, "--data-dir", dataDir.absolutePath)
         val builder = ProcessBuilder(if (nice.canExecute()) listOf(nice.path, "-n", "2") + command else command)
         val developThreads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+        val pipelineCacheDir = pipelineCacheDirectory(context.codeCacheDir).apply { mkdirs() }
         builder.environment().apply {
-            // wgpu keeps its Vulkan pipeline cache here; tempfile uses TMPDIR.
+            // wgpu keeps its Vulkan pipeline cache in SPEKTRAFILM_PIPELINE_CACHE_DIR; tempfile uses TMPDIR.
+            put("SPEKTRAFILM_PIPELINE_CACHE_DIR", pipelineCacheDir.absolutePath)
             put("XDG_CACHE_HOME", context.cacheDir.absolutePath)
             putIfAbsent("RAYON_NUM_THREADS", developThreads.toString())
             put("TMPDIR", scratch.absolutePath)
@@ -500,8 +504,28 @@ class NegsEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "NegsEngine"
+        private val previewBufferLock = Any()
+        private var previewBufferRef: java.lang.ref.SoftReference<ByteBuffer>? = null
 
         internal enum class DataUnpackAction { ReuseInstalled, Unpack, MissingInSlimBuild }
+
+        /** Persistent directory inside Android's `codeCacheDir` for compiled Vulkan pipelines. */
+        internal fun pipelineCacheDirectory(codeCacheDir: File): File = File(codeCacheDir, "negs-gpu")
+
+        /** Builds the `save_options` JSON object passed to `negs`' `save` command. */
+        internal fun buildSaveOptionsJson(
+            jpegQuality: Int,
+            colorSpace: String,
+            imageDescription: String? = null,
+            software: String? = null,
+        ): JSONObject = JSONObject()
+            .put("jpeg_quality", jpegQuality)
+            .put("copy_metadata", true)
+            .put("color_space", colorSpace)
+            .apply {
+                if (!imageDescription.isNullOrEmpty()) put("image_description", imageDescription)
+                if (!software.isNullOrEmpty()) put("software", software)
+            }
 
         /** The stamp written to `.unpacked` and compared on later starts for a bundled build. */
         internal fun expectedDataStamp(bundledStamp: String?, fallbackStamp: String?): String? =
@@ -540,12 +564,41 @@ class NegsEngine(private val context: Context) {
         private fun timings(o: JSONObject): String =
             o.keys().asSequence().joinToString(", ", postfix = " ms") { "$it ${o.optDouble(it).roundToInt()}" }
 
-        /** Reads an RGBA8 preview file into a bitmap. */
+        /**
+         * Reads [expectedBytes] from [file] into a reusable direct [ByteBuffer] via [java.nio.channels.FileChannel],
+         * avoiding 12–48 MB heap `ByteArray` allocations on repeated editor previews.
+         */
+        internal fun <T> withPreviewBytes(file: File, expectedBytes: Int, use: (ByteBuffer) -> T): T = synchronized(previewBufferLock) {
+            val existing = previewBufferRef?.get()
+            val buf = if (existing != null && existing.capacity() >= expectedBytes) {
+                existing
+            } else {
+                ByteBuffer.allocateDirect(expectedBytes).order(java.nio.ByteOrder.nativeOrder()).also {
+                    previewBufferRef = java.lang.ref.SoftReference(it)
+                }
+            }
+            buf.clear()
+            buf.limit(expectedBytes)
+            var total = 0
+            java.io.FileInputStream(file).channel.use { channel ->
+                while (buf.hasRemaining()) {
+                    val n = channel.read(buf)
+                    if (n < 0) break
+                    total += n
+                }
+            }
+            require(total >= expectedBytes) { "Preview is $total bytes, expected $expectedBytes" }
+            buf.flip()
+            use(buf)
+        }
+
+        /** Reads an RGBA8 preview file into a bitmap without allocating a full-frame heap `ByteArray`. */
         fun readPreview(file: File, width: Int, height: Int): Bitmap {
-            val bytes = file.readBytes()
-            require(bytes.size >= width * height * 4) { "Preview is ${bytes.size} bytes, expected ${width * height * 4}" }
-            return createBitmap(width, height).apply {
-                copyPixelsFromBuffer(ByteBuffer.wrap(bytes, 0, width * height * 4))
+            val expectedBytes = width * height * 4
+            return withPreviewBytes(file, expectedBytes) { buf ->
+                createBitmap(width, height).apply {
+                    copyPixelsFromBuffer(buf)
+                }
             }
         }
     }

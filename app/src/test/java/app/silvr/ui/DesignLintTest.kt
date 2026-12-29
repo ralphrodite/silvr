@@ -147,6 +147,8 @@ class DesignLintTest {
             Triple("onErrorContainer on errorContainer", c.onErrorContainer, c.errorContainer),
             Triple("onPhotoMatte on photoMatte", c.onPhotoMatte, c.photoMatte),
             Triple("onPhotoMatteVariant on photoMatte", c.onPhotoMatteVariant, c.photoMatte),
+            Triple("onPhotoMatte on photoMatteGlass", c.onPhotoMatte, c.photoMatteGlass),
+            Triple("onPhotoMatteVariant on photoMatteGlass", c.onPhotoMatteVariant, c.photoMatteGlass),
             Triple("live on photoMatte", c.live, c.photoMatte),
             Triple("error on photoMatte", c.error, c.photoMatte),
         )
@@ -161,6 +163,7 @@ class DesignLintTest {
     fun photoMatteIsAchromatic() {
         val neutrals = listOf(
             "photoMatte" to SilvrColors.photoMatte,
+            "photoMatteGlass" to SilvrColors.photoMatteGlass,
             "onPhotoMatte" to SilvrColors.onPhotoMatte,
             "onPhotoMatteVariant" to SilvrColors.onPhotoMatteVariant,
         )

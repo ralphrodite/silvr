@@ -14,8 +14,6 @@ import android.view.Surface
 import android.view.TextureView
 import app.silvr.film.FilmStock
 import app.silvr.film.Lut
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -115,13 +113,16 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
     private val sceneSlot = TargetSlot()
     private val blackSlot = TargetSlot()
     private val meterSlot = TargetSlot()
-    private val meterBuffer = ByteBuffer.allocateDirect(METER_WIDTH * METER_HEIGHT * 4).order(ByteOrder.nativeOrder())
-    private val meterBytes = ByteArray(METER_WIDTH * METER_HEIGHT * 4)
+    private val meterPbo = AsyncPboReader(METER_WIDTH, METER_HEIGHT)
     private var lastMeterNs = 0L
     private val preSceneSlot = TargetSlot()
-    private val sceneBuffer = ByteBuffer.allocateDirect(SCENE_WIDTH * SCENE_HEIGHT * 4).order(ByteOrder.nativeOrder())
-    private val sceneBytes = ByteArray(SCENE_WIDTH * SCENE_HEIGHT * 4)
+    private val scenePbo = AsyncPboReader(SCENE_WIDTH, SCENE_HEIGHT)
     private var lastSceneNs = 0L
+
+    // Scratch objects confined to the GL thread (zero per-frame heap allocations in 60 fps render).
+    private val renderFrame = RectF()
+    private val cropScratch = FloatArray(16)
+    private val tmpMatrixScratch = FloatArray(16)
 
     private var cameraTexture = 0
     private var surfaceTexture: SurfaceTexture? = null
@@ -214,11 +215,13 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
                 if (!released.get()) {
                     running = false
                     choreographer?.removeFrameCallback(frameCallback)
+                    egl.makeCurrent(offscreen)
+                    meterPbo.discardPending()
+                    scenePbo.discardPending()
                     window?.let { egl.releaseSurface(it) }
                     window = null
                     windowSurface?.release()
                     windowSurface = null
-                    egl.makeCurrent(offscreen)
                 }
             } finally {
                 done.countDown()
@@ -302,7 +305,10 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
                 rec.release()
                 egl.makeCurrent(offscreen)
             }
+            egl.makeCurrent(offscreen)
             releaseCameraSurfaceNow()
+            meterPbo.release()
+            scenePbo.release()
             film.release(); composite.release(); blit.release(); quad.release()
             sceneSlot.release(); blackSlot.release(); meterSlot.release(); preSceneSlot.release(); videoSlot.release()
             window?.let { egl.releaseSurface(it) }
@@ -336,10 +342,31 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
             cameraFrames++
             fresh = true
         }
+        // Poll any in-flight async PBO readbacks even when no new camera frame arrived so
+        // histogram / advisor stats are delivered on the very next vsync without stalling.
+        pollPendingReadbacks()
         val stv = stateVersion
         if (!fresh && stv == lastStateVersion) return
         lastStateVersion = stv
         render(win)
+    }
+
+    private fun pollPendingReadbacks() {
+        val s = state
+        if (s.showHistogram) {
+            meterPbo.pollReady()?.let { bytes ->
+                onLumaStats?.invoke(LumaAnalyzer.analyzeRgbaBytes(bytes, METER_WIDTH * METER_HEIGHT))
+            }
+        } else if (meterPbo.hasPending) {
+            meterPbo.discardPending()
+        }
+        if (s.analyzeScene && s.quality >= 0.85f && onSceneTone != null) {
+            scenePbo.pollReady()?.let { bytes ->
+                onSceneTone?.invoke(LumaAnalyzer.analyzeSceneRgbaBytes(bytes, SCENE_WIDTH * SCENE_HEIGHT))
+            }
+        } else if (scenePbo.hasPending) {
+            scenePbo.discardPending()
+        }
     }
 
     /**
@@ -372,19 +399,20 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
     }
 
     private fun render(win: EGLSurface) {
+        val now = System.nanoTime()
         val s = state
         val stock = s.stock
         ensureFilm()
         s.lut?.let { if (film.loadedLutKey != it.key) film.setLut(it) }
 
-        var frame = RectF(s.frame)
-        val hasContent = stock != null && film.loadedLutKey != null && surfaceTexture != null && cameraFrames > 0 && frame.width() > 1f
+        renderFrame.set(s.frame)
+        val hasContent = stock != null && film.loadedLutKey != null && surfaceTexture != null && cameraFrames > 0 && renderFrame.width() > 1f
         val content: RenderTarget = when {
             hasContent -> {
-                val longSide = max(frame.width(), frame.height())
+                val longSide = max(renderFrame.width(), renderFrame.height())
                 val scale = min(s.quality, MAX_SCENE_LONG_SIDE / longSide)
-                val target = sceneSlot.get((frame.width() * scale).roundToInt(), (frame.height() * scale).roundToInt())
-                cameraMatrix(frame.width() / frame.height(), srcMatrix)
+                val target = sceneSlot.get((renderFrame.width() * scale).roundToInt(), (renderFrame.height() * scale).roundToInt())
+                cameraMatrix(renderFrame.width() / renderFrame.height(), srcMatrix)
                 film.render(
                     stock, cameraTexture, srcMatrix, s.develop, target, cameraFrames, s.compare,
                     // Unprocessed means the camera's own preview.
@@ -399,7 +427,6 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
             }
         }
         if (hasContent && s.showHistogram) {
-            val now = System.nanoTime()
             if (now - lastMeterNs >= METER_INTERVAL_NS) {
                 lastMeterNs = now
                 meterSlot.get(METER_WIDTH, METER_HEIGHT).bind()
@@ -412,15 +439,13 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
                 composite.set("uFocusPeak", 0f)
                 composite.set("uFocusAccent", s.focusAccentR, s.focusAccentG, s.focusAccentB)
                 quad.draw()
-                meterBuffer.clear()
-                GLES30.glReadPixels(0, 0, METER_WIDTH, METER_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, meterBuffer)
-                meterBuffer.rewind()
-                meterBuffer.get(meterBytes)
-                onLumaStats?.invoke(LumaAnalyzer.analyzeRgbaBytes(meterBytes, METER_WIDTH * METER_HEIGHT))
+                // Enqueue async DMA into PBO (returns non-null immediately only on sync fallback).
+                meterPbo.enqueueFromBoundFbo()?.let { bytes ->
+                    onLumaStats?.invoke(LumaAnalyzer.analyzeRgbaBytes(bytes, METER_WIDTH * METER_HEIGHT))
+                }
             }
         }
         if (hasContent && s.analyzeScene && s.quality >= 0.85f && onSceneTone != null) {
-            val now = System.nanoTime()
             if (now - lastSceneNs >= SCENE_INTERVAL_NS && (!s.showHistogram || now - lastMeterNs > 30_000_000L)) {
                 lastSceneNs = now
                 val preTarget = preSceneSlot.get(SCENE_WIDTH, SCENE_HEIGHT)
@@ -435,23 +460,23 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
                     camera = app.silvr.film.CameraColor.IDENTITY,
                 )
                 preTarget.bind()
-                sceneBuffer.clear()
-                GLES30.glReadPixels(0, 0, SCENE_WIDTH, SCENE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, sceneBuffer)
-                sceneBuffer.rewind()
-                sceneBuffer.get(sceneBytes)
-                onSceneTone?.invoke(LumaAnalyzer.analyzeSceneRgbaBytes(sceneBytes, SCENE_WIDTH * SCENE_HEIGHT))
+                scenePbo.enqueueFromBoundFbo()?.let { bytes ->
+                    onSceneTone?.invoke(LumaAnalyzer.analyzeSceneRgbaBytes(bytes, SCENE_WIDTH * SCENE_HEIGHT))
+                }
             }
         }
-        if (frame.width() < 1f || frame.height() < 1f) frame = RectF(0f, 0f, width.toFloat(), height.toFloat())
+        if (renderFrame.width() < 1f || renderFrame.height() < 1f) {
+            renderFrame.set(0f, 0f, width.toFloat(), height.toFloat())
+        }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, width, height)
         composite.use()
         composite.texture("uScene", 0, content.texture)
         composite.set("uScreen", width.toFloat(), height.toFloat())
-        composite.setRect("uFrame", frame)
+        composite.setRect("uFrame", renderFrame)
         composite.set("uHighlightWarn", if (hasContent && s.highlightWarning && !s.compare) 1f else 0f)
-        composite.set("uTime", ((System.nanoTime() / 1_000_000L) % 100_000L) / 1000f)
+        composite.set("uTime", ((now / 1_000_000L) % 100_000L) / 1000f)
         composite.set("uFocusPeak", if (hasContent && !s.compare && s.focusPeak) 1f else 0f)
         composite.set("uFocusAccent", s.focusAccentR, s.focusAccentG, s.focusAccentB)
         quad.draw()
@@ -523,7 +548,7 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
         val target = videoSlot.get(rec.width, rec.height)
         // Encoded uv -> upright (portrait) uv: the stored frame turns 90° clockwise to stand up.
         cameraMatrix(rec.height.toFloat() / rec.width, uprightMatrix)
-        Matrix.multiplyMM(videoMatrix, 0, uprightMatrix, 0, rotationMatrix(270), 0)
+        Matrix.multiplyMM(videoMatrix, 0, uprightMatrix, 0, cachedRotationMatrix(270), 0)
         rec.beginGpu()
         film.render(
             stock, cameraTexture, videoMatrix, s.develop, target, cameraFrames,
@@ -555,10 +580,14 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
         val recorded = videoSlot.target
         if (recorded != null) {
             val f = state.frame
-            val frame = if (f.width() >= 1f && f.height() >= 1f) f else RectF(0f, 0f, width.toFloat(), height.toFloat())
+            if (f.width() >= 1f && f.height() >= 1f) {
+                renderFrame.set(f)
+            } else {
+                renderFrame.set(0f, 0f, width.toFloat(), height.toFloat())
+            }
             // Window px have a top-left origin; GL viewports a bottom-left one.
             val fit = app.silvr.camera.VideoTest.letterbox(
-                frame.left, frame.top, frame.right, frame.bottom, recorded.height.toFloat() / recorded.width,
+                renderFrame.left, renderFrame.top, renderFrame.right, renderFrame.bottom, recorded.height.toFloat() / recorded.width,
             )
             GLES30.glViewport(
                 fit[0].roundToInt(), (height - fit[3]).roundToInt(),
@@ -566,7 +595,7 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
             )
             blit.use()
             blit.texture("uTex", 0, recorded.texture)
-            blit.setMat4("uUvMatrix", rotationMatrix(90))
+            blit.setMat4("uUvMatrix", cachedRotationMatrix(90))
             quad.draw()
         }
         egl.swap(win)
@@ -586,17 +615,13 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
         val sx = if (frameAspect < upright) frameAspect / upright else 1f
         val sy = if (frameAspect < upright) 1f else upright / frameAspect
         val ownTransform = !producerTransform
-        val crop = FloatArray(16).also {
-            Matrix.setIdentityM(it, 0)
-            Matrix.translateM(it, 0, 0.5f, 0.5f, 0f)
-            Matrix.scaleM(it, 0, if (mirror && ownTransform) -sx else sx, sy, 1f)
-            Matrix.translateM(it, 0, -0.5f, -0.5f, 0f)
-        }
-        val a = FloatArray(16)
-        Matrix.multiplyMM(a, 0, rotationMatrix(if (ownTransform) rot else 0), 0, crop, 0)
-        Matrix.multiplyMM(out, 0, stMatrix, 0, a, 0)
+        Matrix.setIdentityM(cropScratch, 0)
+        Matrix.translateM(cropScratch, 0, 0.5f, 0.5f, 0f)
+        Matrix.scaleM(cropScratch, 0, if (mirror && ownTransform) -sx else sx, sy, 1f)
+        Matrix.translateM(cropScratch, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(tmpMatrixScratch, 0, cachedRotationMatrix(if (ownTransform) rot else 0), 0, cropScratch, 0)
+        Matrix.multiplyMM(out, 0, stMatrix, 0, tmpMatrixScratch, 0)
     }
-
 
     private fun Program.setRect(uniform: String, r: RectF) = set(uniform, r.left, r.top, r.right, r.bottom)
 
@@ -609,9 +634,11 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
         private const val SCENE_HEIGHT = 24
         private const val SCENE_INTERVAL_NS = 700_000_000L
         private val IDENTITY4 = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+        private val ROTATION_90 = buildRotationMatrix(90)
+        private val ROTATION_180 = buildRotationMatrix(180)
+        private val ROTATION_270 = buildRotationMatrix(270)
 
-        /** Display uv -> upright-buffer uv for a buffer that needs [degrees] clockwise to stand up. */
-        fun rotationMatrix(degrees: Int): FloatArray {
+        private fun buildRotationMatrix(degrees: Int): FloatArray {
             val m = FloatArray(16)
             Matrix.setIdentityM(m, 0)
             // Column-major: m[0] m[4] m[12] is the first output row (u), m[1] m[5] m[13] the second (v).
@@ -622,5 +649,15 @@ class ViewfinderRenderer(private val context: Context) : TextureView.SurfaceText
             }
             return m
         }
+
+        private fun cachedRotationMatrix(degrees: Int): FloatArray = when (degrees) {
+            90 -> ROTATION_90
+            180 -> ROTATION_180
+            270 -> ROTATION_270
+            else -> IDENTITY4
+        }
+
+        /** Display uv -> upright-buffer uv for a buffer that needs [degrees] clockwise to stand up. */
+        fun rotationMatrix(degrees: Int): FloatArray = cachedRotationMatrix(degrees).copyOf()
     }
 }

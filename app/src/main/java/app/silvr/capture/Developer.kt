@@ -339,6 +339,7 @@ class Developer(
             /** Renders [input] with the shot's recipe and saves the cropped JPEG to [output]. Under the engine session. */
             suspend fun renderAndSave(input: File) {
                 val recipe = currentInfo.recipe
+                val paper = recipe.paperOrDefault(catalog)
                 val isRaw = input == shot.raw
                 val params = recipe.params(
                     catalog,
@@ -348,14 +349,17 @@ class Developer(
                     outputColorSpace = targetColorSpace,
                     rawFacts = if (isRaw) shot.rawFacts() else null,
                 )
-                val r = engine.render(input, recipe.film, recipe.paperOrDefault(catalog), params, preview = DISCARD, limitPreview = false)
+                val r = engine.render(input, recipe.film, paper, params, preview = DISCARD, limitPreview = false)
                 renderedAt = System.nanoTime()
+                val description = describe(catalog, recipe, paper)
                 engine.save(
                     r.id, output,
                     jpegQuality = OUTPUT_JPEG_QUALITY,
                     crop = frameCrop(r.outputWidth, r.outputHeight, recipe.aspect, recipe.straighten, recipe.zoomCrop(isRaw)),
                     border = recipe.border.negs,
                     colorSpace = targetColorSpace,
+                    imageDescription = PhotoStore.asciiExifDescription(description),
+                    software = PhotoStore.EXIF_SOFTWARE,
                 )
                 rendered = r
             }
@@ -502,8 +506,15 @@ class Developer(
             val finalPaper = finalRecipe.paperOrDefault(catalog)
             val savedAt = System.nanoTime()
             val description = describe(catalog, finalRecipe, finalPaper)
-            val uri = store.saveDeveloped(output, shot, currentInfo.takenAt, description, replace = currentInfo.developed, reserved = reserving?.await())
-                ?: error("Couldn't save to the gallery")
+            val uri = store.saveDeveloped(
+                output,
+                shot,
+                currentInfo.takenAt,
+                description,
+                replace = currentInfo.developed,
+                reserved = reserving?.await(),
+                exifAlreadyWritten = true,
+            ) ?: error("Couldn't save to the gallery")
             published = true
             // Only the develop's own fields: a favourite or an edit made while it ran stays.
             recordDeveloped(shot, uri, finalRecipe)

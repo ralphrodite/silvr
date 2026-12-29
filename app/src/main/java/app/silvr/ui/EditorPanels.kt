@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import app.silvr.engine.NegsCatalog
 import app.silvr.film.boxSpeedOf
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.expressive.ChipChoice
 import app.silvr.ui.expressive.ConnectedChoice
 import app.silvr.ui.expressive.SilvrSlider
@@ -98,15 +99,16 @@ internal fun EditorFloatingPanel(
 ) {
     val reducedMotion = rememberReducedMotion()
     val sizeSpec = if (reducedMotion) snap<IntSize>() else MaterialTheme.motionScheme.fastSpatialSpec()
-    val scheme = MaterialTheme.colorScheme
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = Space.x4)
-            .animateContentSize(animationSpec = sizeSpec),
-        shape = SilvrShape.ExtraLarge,
-        color = scheme.surfaceContainerLow,
-        contentColor = scheme.onSurface,
+            .animateContentSize(animationSpec = sizeSpec)
+            .adaptiveGlass(
+                cornerRadius = SilvrGlass.CornerPanel,
+                tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPanel),
+                appearance = SilvrGlass.PanelAppearance,
+            ),
     ) {
         Column(
             Modifier

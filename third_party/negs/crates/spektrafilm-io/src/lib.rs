@@ -541,15 +541,19 @@ fn develop_unpacked(
     defer_wb: bool,
 ) -> Result<RawlerImage> {
     let decode_params = rawler::decoders::RawDecodeParams::default();
-    // Silvr: read DNG OpcodeList2 GainMaps and OpcodeList3/vendor lens profile
-    // in a single decoder/IFD pass. GainMaps honour `lens_correction.enabled`
-    // and `keep_vignette`, then feed into upstream's pre-demosaic `highlights`
-    // + `gain_map` path so clipping is detected pre-GainMap and maps are never
-    // applied twice.
-    let (profile, lens_gain_maps) = if libraw.is_none() {
-        lens::read_profile_and_gain_maps_from(src)
+    // Silvr: read DNG OpcodeList2 GainMaps, OpcodeList3/vendor lens profile,
+    // and EXIF orientation in a single decoder/IFD pass. GainMaps honour
+    // `lens_correction.enabled` and `keep_vignette`, then feed into upstream's
+    // pre-demosaic `highlights` + `gain_map` path so clipping is detected
+    // pre-GainMap and maps are never applied twice.
+    let side = if libraw.is_none() {
+        Some(lens::read_side_data_from(src))
     } else {
-        (None, None)
+        None
+    };
+    let (profile, lens_gain_maps, dng_orientation) = match side {
+        Some(s) => (s.profile, s.lens_gain_maps, s.orientation),
+        None => (None, None, None),
     };
     let kept_falloff = (lens_correction.enabled && lens_correction.keep_vignette > 0)
         .then(|| lens_gain_maps.as_ref().map(|g| g.keeping_falloff(lens_correction.keep_vignette)))
@@ -572,11 +576,12 @@ fn develop_unpacked(
         lens::apply(&mut img, profile, area);
     }
     let lens = profile.map(|p| p.source).or_else(|| lens_gain_maps.map(|_| lens::Source::Dng));
-    // rawler still sets RawImage::orientation to Normal: read EXIF ourselves.
+    // rawler still sets RawImage::orientation to Normal: reuse DNG orientation
+    // parsed above when available, falling back to `raw_exif_orientation`.
     let (libraw, orientation) = match libraw {
         Some((version, Some(orientation))) => (Some(version), orientation),
         Some((version, None)) => (Some(version), raw_exif_orientation(src, &decode_params)),
-        None => (None, raw_exif_orientation(src, &decode_params)),
+        None => (None, dng_orientation.unwrap_or_else(|| raw_exif_orientation(src, &decode_params))),
     };
     let image = if orient { img.oriented(orientation) } else { img };
     Ok(RawlerImage { image, lens, libraw, orientation, wb_base })
@@ -643,9 +648,12 @@ fn develop_decoded_with_deferred(
     // into an error instead of taking the app down.
     let (intermediate, wb_base) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         white_balance::prepare(&mut raw, wb)?;
-        let highlights = highlights::Highlights::new(&raw, wb, gain_maps);
-        let has_hl_recon = highlights.has_reconstruction();
+        // Scale sensor samples once into `RawImageData::Float` before highlight
+        // analysis so `Highlights::new_scaled` borrows strips directly instead
+        // of re-scaling the full sensor up to 3× (0-ULP identical).
         raw.apply_scaling().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let highlights = highlights::Highlights::new_scaled(&raw, wb, gain_maps);
+        let has_hl_recon = highlights.has_reconstruction();
         highlights.develop_full(&mut raw, gain_maps, pre_gain);
         // The develop consumes the sensor data, so it never holds a second
         // copy; the rest (the matrices, the white balance) calibrates.
@@ -663,7 +671,6 @@ fn develop_decoded_with_deferred(
                 gain_map::apply_cfa_post_demosaic(gain_maps, pixels, crop.p.x, crop.p.y, active);
             }
         }
-        let mut intermediate = calibrate(&meta, intermediate, wb_target_cct(&wb));
         let mono = white_balance::is_monochrome(&meta);
         // Defer `white_balance::finish` only when no step before it read
         // temperature/tint: monochrome sensors ignore WB altogether; D65 color
@@ -675,9 +682,12 @@ fn develop_decoded_with_deferred(
         } else {
             RawWbBase::Fixed
         };
-        if wb_base != RawWbBase::D65Unadjusted {
-            white_balance::finish(&mut intermediate, wb, mono)?;
-        }
+        let finish_matrix = if !mono && wb_base != RawWbBase::D65Unadjusted {
+            white_balance::adjustment_matrix_for(wb)
+        } else {
+            None
+        };
+        let intermediate = calibrate_and_finish(&meta, intermediate, wb_target_cct(&wb), finish_matrix);
         Ok((intermediate, wb_base))
     }))
     .map_err(|p| anyhow::anyhow!("RAW develop failed: panicked: {}", panic_message(&p)))?
@@ -755,11 +765,10 @@ fn wb_target_cct(wb: &RawWhiteBalance) -> Option<f32> {
 
 /// rawler 0.8's Calibrate step (camera RGB → linear sRGB through the
 /// camera's D65 matrix, Bradford-adapted when it has none), without its
-/// final `clip_euclidean_norm_avg`. That clip floored negative channels
-/// (colours outside sRGB) and rescaled every pixel with a channel above 1,
-/// whether or not the sensor had clipped there, so bright but unclipped
-/// highlights lost their linearity and saturation. Here the result stays
-/// linear and unclamped.
+/// final `clip_euclidean_norm_avg`. When `wb_matrix` is `Some`, applies
+/// [`white_balance::apply_pixel`] in the same parallel pass per pixel with the
+/// exact `f32 -> f64 -> f32` arithmetic of [`white_balance::finish`], saving a
+/// full-frame DRAM pass.
 ///
 /// Three-colour data arrives white balanced, its highlights reconstructed
 /// (`highlights`). Four-colour sensors are balanced here and, as darktable
@@ -770,6 +779,15 @@ fn calibrate(
     intermediate: rawler::imgop::develop::Intermediate,
     target_cct_k: Option<f32>,
 ) -> rawler::imgop::develop::Intermediate {
+    calibrate_and_finish(raw, intermediate, target_cct_k, None)
+}
+
+fn calibrate_and_finish(
+    raw: &rawler::RawImage,
+    intermediate: rawler::imgop::develop::Intermediate,
+    target_cct_k: Option<f32>,
+    wb_matrix: Option<[[f64; 3]; 3]>,
+) -> rawler::imgop::develop::Intermediate {
     use rawler::imgop::develop::Intermediate;
     let (_, cam2rgb) = camera_matrices_for_cct(raw, target_cct_k);
     let develop = |cam: &[f32]| -> [f32; 3] {
@@ -779,7 +797,10 @@ fn calibrate(
                 *out += cam2rgb[i][c] * v;
             }
         }
-        rgb
+        match wb_matrix {
+            Some(m) => white_balance::apply_pixel(&m, rgb),
+            None => rgb,
+        }
     };
     match intermediate {
         Intermediate::ThreeColor(mut pixels) => {
@@ -980,5 +1001,63 @@ mod tests {
             err.to_string(),
             "unsupported image format: .jpg (supported: tiff, png, raw)"
         );
+    }
+
+    #[test]
+    fn fused_calibrate_and_finish_matches_separate_bit_for_bit() {
+        use rawler::decoders::Camera;
+        use rawler::imgop::develop::Intermediate;
+        use rawler::imgop::xyz::Illuminant;
+        use rawler::pixarray::{Color2D, PixU16};
+        use rawler::rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel};
+
+        let mut camera = Camera::new();
+        camera.color_matrix.insert(
+            Illuminant::D65,
+            vec![0.72, -0.18, -0.06, -0.38, 1.22, 0.16, -0.04, 0.19, 0.62],
+        );
+        let raw = rawler::RawImage::new(
+            camera,
+            PixU16::new_with(vec![0; 4], 2, 2),
+            1,
+            [1.0; 4],
+            RawPhotometricInterpretation::LinearRaw,
+            Some(BlackLevel::new(&[0u16; 4], 2, 2, 1)),
+            Some(WhiteLevel::new(vec![16383])),
+            false,
+        );
+        let pixels = vec![
+            [0.05, 0.12, 0.08],
+            [0.85, 0.62, 0.31],
+            [1.42, 1.15, 0.94],
+            [-0.02, 0.33, 1.75],
+            [0.44, 0.44, 0.44],
+            [0.0, 0.0, 0.0],
+        ];
+        let wb = RawWhiteBalance {
+            mode: RawWhiteBalanceMode::Custom,
+            temperature: 3800.0,
+            tint: 1.07,
+            ..Default::default()
+        };
+        let wb_matrix = white_balance::adjustment_matrix_for(wb);
+        assert!(wb_matrix.is_some());
+
+        let mut sep = calibrate(&raw, Intermediate::ThreeColor(Color2D::new_with(pixels.clone(), 3, 2)), Some(6504.0));
+        white_balance::finish(&mut sep, wb, false).unwrap();
+        let fused = calibrate_and_finish(
+            &raw,
+            Intermediate::ThreeColor(Color2D::new_with(pixels, 3, 2)),
+            Some(6504.0),
+            wb_matrix,
+        );
+        let (Intermediate::ThreeColor(a), Intermediate::ThreeColor(b)) = (fused, sep) else {
+            unreachable!()
+        };
+        for (i, (pa, pb)) in a.data.iter().zip(&b.data).enumerate() {
+            for c in 0..3 {
+                assert_eq!(pa[c].to_bits(), pb[c].to_bits(), "pixel {i} ch {c}: fused={} sep={}", pa[c], pb[c]);
+            }
+        }
     }
 }
