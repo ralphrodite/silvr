@@ -61,7 +61,10 @@ Switch back to the default `android` profile before building a release APK.
 ## 2. Run Tests & Lint
 
 ```bash
-# JVM unit tests (500+ tests including DesignLintTest, ColorMatchTest, RawMergeReplayTest)
+# Build/release helper tests
+python3 -m unittest discover -s tools/build -p "test_*.py" -v
+
+# JVM unit tests (579+ tests including CameraLensesTest, DesignLintTest, ColorMatchTest, RawMergeReplayTest)
 ./gradlew :app:testDebugUnitTest
 
 # Android Lint (0 errors required)
@@ -106,7 +109,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 adb shell cmd package compile -m speed-profile -f app.silvr
 ```
 
-### Release Signing
+### Release Signing & Automated Releases
 
 By default, local builds without a release keystore sign with the Android SDK debug key (handy for
 sideloading over a debug install without clearing the local roll). For distributable release APKs,
@@ -121,6 +124,13 @@ configure either:
    ```
 2. Or environment variables (used by `.github/workflows/release.yml`):
    `SIGNING_STORE_FILE`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS`, `SIGNING_KEY_PASSWORD`.
+
+GitHub Actions (`.github/workflows/auto-release.yml` + `tools/build/auto_release.py`) automatically
+builds and publishes a signed beta pre-release APK (`vX.(Y+1).0-beta.N`) after every **2** merged
+PRs on `main` once CI passes (`AUTO_RELEASE_BETA_COMMITS` repo variable overrides the threshold).
+Stable releases (`vX.(Y+1).0`) are promoted manually via **Actions → Auto Release → Run workflow**
+with `force=stable` and `dry_run=false` once a beta APK has been verified on device (or automatically
+if `AUTO_RELEASE_STABLE_COMMITS > 0` is set).
 
 ---
 
