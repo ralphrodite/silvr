@@ -4,10 +4,21 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "gradle"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      gradle-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
     # Note: third_party/negs Cargo dependencies track upstream negs (see third_party/negs/VENDORED.md)
     # rather than independent Dependabot bumps, to avoid three-way merge conflicts on engine upgrades.

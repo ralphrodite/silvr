@@ -5,9 +5,9 @@ Used by `.github/workflows/auto-release.yml` and `.github/workflows/release.yml`
 
 Cadence (defaults):
   - Counts first-parent commits on `main` (so each merged PR counts as 1).
-  - Cuts a beta pre-release (`vX.(Y+1).0-beta.N`) every `BETA_COMMITS` commits since the last tag.
-  - Cuts a stable release (`vX.(Y+1).0`) once `STABLE_COMMITS` commits have landed since the last
-    stable tag.
+  - Cuts a beta pre-release (`vX.(Y+1).0-beta.N`) every `BETA_COMMITS` commits since the last tag (default: 2).
+  - Cuts a stable release (`vX.(Y+1).0`) manually via `--force stable` when `STABLE_COMMITS` is `0` (default),
+    or automatically once `STABLE_COMMITS` commits have landed since the last stable tag when `> 0`.
 
 Android versionCode scheme (strictly monotonic across SemVer ordering):
   major * 1_000_000 + minor * 10_000 + patch * 100 + prerelease_offset
@@ -33,8 +33,8 @@ SEMVER_TAG_RE = re.compile(
 )
 PRERELEASE_NUM_RE = re.compile(r"^(alpha|beta|rc)\.([1-9]\d*)$")
 
-DEFAULT_BETA_COMMITS = 5
-DEFAULT_STABLE_COMMITS = 15
+DEFAULT_BETA_COMMITS = 2
+DEFAULT_STABLE_COMMITS = 0
 
 
 @dataclass(frozen=True)
@@ -141,8 +141,8 @@ def decide_release(
 ) -> dict[str, object]:
     if beta_commits < 1:
         raise ValueError(f"beta_commits must be >= 1, got {beta_commits}")
-    if stable_commits < 1:
-        raise ValueError(f"stable_commits must be >= 1, got {stable_commits}")
+    if stable_commits < 0:
+        raise ValueError(f"stable_commits must be >= 0, got {stable_commits}")
     if force not in ("none", "beta", "stable"):
         raise ValueError(f"force must be one of none, beta, stable; got {force!r}")
 
@@ -207,7 +207,7 @@ def decide_release(
     elif force == "beta":
         release_kind = "beta"
         reason = f"Manual beta release requested ({commits_since_any} commits since {last_any.tag if last_any else 'start'})."
-    elif commits_since_stable >= stable_commits and commits_since_any > 0:
+    elif stable_commits > 0 and commits_since_stable >= stable_commits and commits_since_any > 0:
         release_kind = "stable"
         reason = (
             f"{commits_since_stable} first-parent commits since "
@@ -220,11 +220,15 @@ def decide_release(
             f"{last_any.tag if last_any else 'start'} (>= {beta_commits})."
         )
     else:
+        stable_note = (
+            f"{commits_since_stable}/{stable_commits} since last stable "
+            f"({last_stable.tag if last_stable else 'none'})"
+            if stable_commits > 0
+            else f"{commits_since_stable} since last stable ({last_stable.tag if last_stable else 'none'}; manual-only)"
+        )
         base_result["reason"] = (
             f"Thresholds not met: {commits_since_any}/{beta_commits} commits since last tag "
-            f"({last_any.tag if last_any else 'none'}), "
-            f"{commits_since_stable}/{stable_commits} since last stable "
-            f"({last_stable.tag if last_stable else 'none'})."
+            f"({last_any.tag if last_any else 'none'}), {stable_note}."
         )
         return base_result
 

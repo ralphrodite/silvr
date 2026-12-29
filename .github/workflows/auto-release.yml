@@ -56,8 +56,8 @@ jobs:
       - name: Decide beta or stable release
         id: calc
         env:
-          BETA_COMMITS: ${{ vars.AUTO_RELEASE_BETA_COMMITS || '5' }}
-          STABLE_COMMITS: ${{ vars.AUTO_RELEASE_STABLE_COMMITS || '15' }}
+          BETA_COMMITS: ${{ vars.AUTO_RELEASE_BETA_COMMITS || '2' }}
+          STABLE_COMMITS: ${{ vars.AUTO_RELEASE_STABLE_COMMITS || '0' }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE_MODE: ${{ inputs.force || 'none' }}
@@ -94,12 +94,17 @@ jobs:
           fi
           echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
 
+          STABLE_GOAL="${STABLE_COMMITS}"
+          if [[ "$STABLE_COMMITS" == "0" ]]; then
+            STABLE_GOAL="manual (workflow_dispatch force=stable)"
+          fi
+
           {
             echo "### Auto Release Decision"
             echo "- **Publish:** \`${PUBLISH}\` (dry_run: \`${DRY_RUN:-false}\`, force: \`${FORCE_MODE}\`)"
             echo "- **Tag:** \`${TAG:-none}\` (prerelease: \`${PRERELEASE}\`, versionName: \`${VERSION_NAME:-n/a}\`, versionCode: \`${VERSION_CODE:-n/a}\`)"
             echo "- **Commits since last tag (\`${LAST_ANY:-none}\`):** ${SINCE_ANY} / ${BETA_COMMITS}"
-            echo "- **Commits since last stable (\`${LAST_STABLE:-none}\`):** ${SINCE_STABLE} / ${STABLE_COMMITS}"
+            echo "- **Commits since last stable (\`${LAST_STABLE:-none}\`):** ${SINCE_STABLE} / ${STABLE_GOAL}"
             echo "- **Reason:** ${REASON}"
           } >> "$GITHUB_STEP_SUMMARY"
 
