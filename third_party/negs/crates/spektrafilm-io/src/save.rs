@@ -45,6 +45,12 @@ pub struct SaveOptions {
     /// `io.output_color_space`). Only its profile is written: the caller
     /// renders or converts the image into it.
     pub color_space: String,
+    /// Optional EXIF `ImageDescription` written into IFD0 (e.g. film stock name)
+    /// during the single encode pass, avoiding a second full-file EXIF rewrite.
+    pub image_description: Option<String>,
+    /// Optional EXIF `Software` override written into IFD0 (defaults to
+    /// [`crate::metadata::SOFTWARE`] when `None`).
+    pub software: Option<String>,
     /// The pixels are linear (`io.output_cctf_encoding` off), so the
     /// profile gets a linear tone curve.
     #[serde(skip)]
@@ -57,9 +63,29 @@ impl Default for SaveOptions {
             copy_metadata: true,
             bit_depth: None,
             color_space: "sRGB".into(),
+            image_description: None,
+            software: None,
             linear: false,
         }
     }
+}
+
+fn resolved_metadata<'a>(
+    metadata: Option<&'a ImageMetadata>,
+    options: &SaveOptions,
+) -> Option<std::borrow::Cow<'a, ImageMetadata>> {
+    let base = if options.copy_metadata { metadata } else { None };
+    if options.image_description.is_none() && options.software.is_none() {
+        return base.map(std::borrow::Cow::Borrowed);
+    }
+    let mut owned = base.cloned().unwrap_or_default();
+    if let Some(desc) = &options.image_description {
+        owned.image_description = Some(desc.clone());
+    }
+    if let Some(sw) = &options.software {
+        owned.software = Some(sw.clone());
+    }
+    Some(std::borrow::Cow::Owned(owned))
 }
 
 /// Save `img` as TIFF, PNG or JPEG, chosen by the extension of `path`,
@@ -76,11 +102,8 @@ pub fn save_image_with_options(
 ) -> Result<()> {
     let (format, depth, space) = options.plan(path)?;
     let icc = crate::icc::profile(space, options.linear);
-    let metadata = if options.copy_metadata {
-        metadata
-    } else {
-        None
-    };
+    let resolved = resolved_metadata(metadata, options);
+    let metadata = resolved.as_deref();
     match format {
         Format::Tiff => save_tiff(img, path, metadata, depth, icc),
         Format::Png => save_png(img, path, metadata, depth, icc),
@@ -106,7 +129,8 @@ pub fn save_rgb8_with_options(
     let (format, depth, space) = options.plan(path)?;
     ensure!(depth == 8, "save_rgb8_with_options requires 8-bit output, got {depth}-bit");
     let icc = crate::icc::profile(space, options.linear);
-    let metadata = if options.copy_metadata { metadata } else { None };
+    let resolved = resolved_metadata(metadata, options);
+    let metadata = resolved.as_deref();
     match format {
         Format::Tiff => {
             let mut file = create(path)?;
@@ -137,7 +161,8 @@ pub fn save_rgb16_with_options(
     let (format, depth, space) = options.plan(path)?;
     ensure!(depth == 16, "save_rgb16_with_options requires 16-bit output, got {depth}-bit");
     let icc = crate::icc::profile(space, options.linear);
-    let metadata = if options.copy_metadata { metadata } else { None };
+    let resolved = resolved_metadata(metadata, options);
+    let metadata = resolved.as_deref();
     match format {
         Format::Tiff => {
             let mut file = create(path)?;
@@ -174,7 +199,8 @@ pub fn encode_jpeg_rgb8(
     let space = RgbColourspace::find(&options.color_space)
         .with_context(|| format!("unknown colour space: {}", options.color_space))?;
     let icc = crate::icc::profile(space, options.linear);
-    let metadata = if options.copy_metadata { metadata } else { None };
+    let resolved = resolved_metadata(metadata, options);
+    let metadata = resolved.as_deref();
     let mut out = Vec::with_capacity(((width as usize * height as usize) / 6).max(64 * 1024));
     {
         let mut writer = JfifDensityWriter::new(&mut out, EXPORT_DPI as u16);
@@ -685,6 +711,8 @@ mod tests {
                 (ExifTag::Contrast.into(), Value::Short(vec![1])),
             ]
             .into(),
+            image_description: None,
+            software: None,
         }
     }
 
@@ -1156,5 +1184,58 @@ mod tests {
         let mem_path = dir.path("mem.jpg");
         std::fs::write(&mem_path, &mem_jpg).unwrap();
         assert_ifd0_300_dpi(&exif_ifd0(&mem_path), "encode_jpeg_rgb8");
+    }
+
+    #[test]
+    fn save_options_image_description_and_software_tags_written_in_one_pass() {
+        let dir = Scratch::new("save-opts-exif");
+        let img = test_image();
+        let meta = sample_metadata();
+        let opts = SaveOptions {
+            copy_metadata: true,
+            image_description: Some("Kodak Portra 400".into()),
+            software: Some("Silvr".into()),
+            ..Default::default()
+        };
+        for ext in ["jpg", "png", "tif"] {
+            let out = dir.path(&format!("tagged.{ext}"));
+            save_image_with_options(&img, &out, Some(&meta), &opts).unwrap();
+            let ifd0 = exif_ifd0(&out);
+            let desc = ifd0
+                .get_entry(ExifTag::ImageDescription)
+                .and_then(|e| e.value.as_string())
+                .map(|s| s.trim_end_matches('\0').to_string());
+            let sw = ifd0
+                .get_entry(ExifTag::Software)
+                .and_then(|e| e.value.as_string())
+                .map(|s| s.trim_end_matches('\0').to_string());
+            assert_eq!(desc.as_deref(), Some("Kodak Portra 400"), "{ext} ImageDescription");
+            assert_eq!(sw.as_deref(), Some("Silvr"), "{ext} Software");
+            // Camera Make/Model are still preserved alongside the overrides.
+            assert_eq!(
+                ifd0.get_entry(ExifTag::Make).and_then(|e| e.value.as_string()).map(|s| s.trim_end_matches('\0')),
+                Some("NIKON CORPORATION"),
+                "{ext} Make"
+            );
+        }
+        // Also works when copy_metadata is false (no camera metadata, still writes tags).
+        let stripped = dir.path("stripped.jpg");
+        let opts_no_copy = SaveOptions {
+            copy_metadata: false,
+            image_description: Some("Ilford HP5 Plus".into()),
+            software: Some("Silvr".into()),
+            ..Default::default()
+        };
+        save_image_with_options(&img, &stripped, Some(&meta), &opts_no_copy).unwrap();
+        let ifd0 = exif_ifd0(&stripped);
+        assert_eq!(
+            ifd0.get_entry(ExifTag::ImageDescription).and_then(|e| e.value.as_string()).map(|s| s.trim_end_matches('\0')),
+            Some("Ilford HP5 Plus")
+        );
+        assert_eq!(
+            ifd0.get_entry(ExifTag::Software).and_then(|e| e.value.as_string()).map(|s| s.trim_end_matches('\0')),
+            Some("Silvr")
+        );
+        assert!(ifd0.get_entry(ExifTag::Make).is_none());
     }
 }

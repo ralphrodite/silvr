@@ -138,6 +138,18 @@ impl Highlights {
     /// Analyse `raw`: unscaled, its white balance prepared
     /// (`white_balance::prepare`).
     pub(crate) fn new(raw: &RawImage, settings: RawWhiteBalance, gain_maps: &[GainMap]) -> Self {
+        Self::new_impl(raw, settings, gain_maps, false)
+    }
+
+    /// Analyse `raw` after `raw.apply_scaling()` has already produced
+    /// `RawImageData::Float`, borrowing strips directly without re-scaling the
+    /// sensor data 2–3× (0-ULP identical to calling [`Self::new`] before
+    /// `apply_scaling()`).
+    pub(crate) fn new_scaled(raw: &RawImage, settings: RawWhiteBalance, gain_maps: &[GainMap]) -> Self {
+        Self::new_impl(raw, settings, gain_maps, true)
+    }
+
+    fn new_impl(raw: &RawImage, settings: RawWhiteBalance, gain_maps: &[GainMap], already_scaled: bool) -> Self {
         let wb = raw.wb_coeffs.map(|v| if v.is_finite() && v > 0.0 { v } else { 1.0 });
         let kind = kind(raw);
         let mut hl = Self { wb, clip: [CLIP; 3], kind, recon: None };
@@ -149,7 +161,7 @@ impl Highlights {
         if area.d.w == 0 || area.d.h == 0 {
             return hl;
         }
-        let (hist, max) = hl.histogram(raw, area);
+        let (hist, max) = hl.histogram(raw, area, already_scaled);
         let limit = linear_response_limit(raw);
         // A colour's own spike, else one the colours show together (one may
         // clip too rarely to show it alone).
@@ -170,8 +182,8 @@ impl Highlights {
             return hl;
         }
         let correction = correction(raw, settings);
-        let mask = dilate(&hl.mask(raw, area), area.d.w.div_ceil(3), area.d.h.div_ceil(3));
-        let chroma = hl.chroma(raw, area, gain_maps, &mask, correction);
+        let mask = dilate(&hl.mask(raw, area, already_scaled), area.d.w.div_ceil(3), area.d.h.div_ceil(3));
+        let chroma = hl.chroma(raw, area, gain_maps, &mask, correction, already_scaled);
         let min = if linear { MIN_SAMPLES_LINEAR } else { MIN_SAMPLES_CFA };
         let chroma = std::array::from_fn(|c| if chroma.1[c] > min { (chroma.0[c] / chroma.1[c] as f64) as f32 } else { 0.0 });
         let white = std::array::from_fn(|c| hl.clip[c] * hl.wb[c]);
@@ -298,14 +310,14 @@ impl Highlights {
     }
 
     /// Per colour, a histogram of the top of the scaled range and the most.
-    fn histogram(&self, raw: &RawImage, area: Rect) -> ([[u32; HIST_BINS]; 3], [f32; 3]) {
+    fn histogram(&self, raw: &RawImage, area: Rect, already_scaled: bool) -> ([[u32; HIST_BINS]; 3], [f32; 3]) {
         let empty = || ([[0u32; HIST_BINS]; 3], [0.0f32; 3]);
         let bin = |v: f32| (((v - HIST_FROM) / (HIST_TO - HIST_FROM) * HIST_BINS as f32) as usize).min(HIST_BINS - 1);
         strips(&self.kind, area)
             .into_par_iter()
             .map(|(y0, y1)| {
                 let (mut hist, mut max) = empty();
-                let data = scaled_rows(raw, &self.kind, y0, y1);
+                let data = scaled_rows_cow(raw, &self.kind, y0, y1, already_scaled);
                 self.each_value(&data, raw.width, area, y0, y0..y1, |_, _, c, v| {
                     max[c] = max[c].max(v);
                     if v >= HIST_FROM {
@@ -326,11 +338,11 @@ impl Highlights {
     }
 
     /// Per 3×3 superpixel of the area, a bit per colour that clipped in it.
-    fn mask(&self, raw: &RawImage, area: Rect) -> Vec<u8> {
+    fn mask(&self, raw: &RawImage, area: Rect, already_scaled: bool) -> Vec<u8> {
         let mw = area.d.w.div_ceil(3);
         let mask: Vec<AtomicU8> = (0..mw * area.d.h.div_ceil(3)).map(|_| AtomicU8::new(0)).collect();
         strips(&self.kind, area).into_par_iter().for_each(|(y0, y1)| {
-            let data = scaled_rows(raw, &self.kind, y0, y1);
+            let data = scaled_rows_cow(raw, &self.kind, y0, y1, already_scaled);
             self.each_value(&data, raw.width, area, y0, y0..y1, |y, x, c, v| {
                 if v >= self.clip[c] {
                     let m = (y - area.p.y) / 3 * mw + (x - area.p.x) / 3;
@@ -345,7 +357,15 @@ impl Highlights {
     /// mean difference between unclipped photosites near clipped ones and
     /// their estimate. Summed per row, then in order, so every path gets
     /// the same value.
-    fn chroma(&self, raw: &RawImage, area: Rect, gain_maps: &[GainMap], mask: &[u8], correction: [f32; 3]) -> ([f64; 3], [u64; 3]) {
+    fn chroma(
+        &self,
+        raw: &RawImage,
+        area: Rect,
+        gain_maps: &[GainMap],
+        mask: &[u8],
+        correction: [f32; 3],
+        already_scaled: bool,
+    ) -> ([f64; 3], [u64; 3]) {
         let mw = area.d.w.div_ceil(3);
         let rows: Vec<([f64; 3], [u64; 3])> = strips(&self.kind, area)
             .into_par_iter()
@@ -361,7 +381,7 @@ impl Highlights {
                         // One more row each side for the window.
                         let ly0 = y0.saturating_sub(2);
                         let ly1 = (y1 + 2).min(raw.height & !1);
-                        let mut data = scaled_rows(raw, &self.kind, ly0, ly1);
+                        let mut data = scaled_rows_cow(raw, &self.kind, ly0, ly1, already_scaled).into_owned();
                         let active = crate::gain_map::active_rect(raw);
                         let clipped = self.clipped_cfa(cfa, &data, raw.width, ly0);
                         if !gain_maps.is_empty() {
@@ -393,7 +413,7 @@ impl Highlights {
                             .collect();
                     }
                     Kind::Linear { .. } => {
-                        let mut flat = scaled_rows(raw, &self.kind, y0, y1);
+                        let mut flat = scaled_rows_cow(raw, &self.kind, y0, y1, already_scaled).into_owned();
                         let clipped: Vec<u8> = flat
                             .chunks_exact(3)
                             .map(|p| (0..3).fold(0u8, |m, c| m | (((p[c] >= self.clip[c]) as u8) << c)))
@@ -513,6 +533,32 @@ fn strips(kind: &Kind, area: Rect) -> Vec<(usize, usize)> {
         _ => (start, end),
     };
     (start..end).step_by(STRIP).map(|y| (y, (y + STRIP).min(end))).collect()
+}
+
+/// Borrow already-scaled float strips when `already_scaled` is true (zero
+/// allocation and zero black/white level re-scaling), falling back to
+/// [`scaled_rows`] otherwise.
+fn scaled_rows_cow<'a>(raw: &'a RawImage, kind: &Kind, y0: usize, y1: usize, already_scaled: bool) -> std::borrow::Cow<'a, [f32]> {
+    if already_scaled && let RawImageData::Float(all) = &raw.data {
+        match kind {
+            Kind::Cfa { .. } => {
+                return std::borrow::Cow::Borrowed(&all[y0 * raw.width..y1 * raw.width]);
+            }
+            Kind::Linear { area } => {
+                if area.p.x == 0 && area.d.w == raw.width {
+                    return std::borrow::Cow::Borrowed(&all[y0 * raw.width * 3..y1 * raw.width * 3]);
+                }
+                let mut flat = Vec::with_capacity((y1 - y0) * area.d.w * 3);
+                for y in y0..y1 {
+                    let start = (y * raw.width + area.p.x) * 3;
+                    flat.extend_from_slice(&all[start..start + area.d.w * 3]);
+                }
+                return std::borrow::Cow::Owned(flat);
+            }
+            Kind::Other => return std::borrow::Cow::Borrowed(&[]),
+        }
+    }
+    std::borrow::Cow::Owned(scaled_rows(raw, kind, y0, y1))
 }
 
 /// Rows `y0..y1` scaled as rawler scales them: a mosaic's full sensor width

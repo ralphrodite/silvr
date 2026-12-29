@@ -110,6 +110,21 @@ impl GainMap {
 ///
 /// Returns an empty `Vec` immediately for non-DNG files (zero overhead on
 /// NEF/ARW/CR3/RAF/ORF/RW2) and never panics on malformed files.
+pub(crate) fn read_from_ifd(tags: &rawler::formats::tiff::IFD) -> Vec<GainMap> {
+    let mut out = Vec::new();
+    for (tag, stage) in [
+        (OPCODE_LIST2, OpcodeStage::List2),
+        (OPCODE_LIST3, OpcodeStage::List3),
+    ] {
+        if let Some(entry) = tags.get_entry(tag)
+            && let Value::Undefined(bytes) | Value::Byte(bytes) = &entry.value
+        {
+            out.extend(parse_stage(bytes, stage));
+        }
+    }
+    out
+}
+
 pub(crate) fn read_from(src: &RawSource) -> Vec<GainMap> {
     if !crate::raw::is_dng(src.buf()) {
         return Vec::new();
@@ -121,18 +136,7 @@ pub(crate) fn read_from(src: &RawSource) -> Vec<GainMap> {
         let Ok(Some(tags)) = decoder.ifd(WellKnownIFD::VirtualDngRawTags) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for (tag, stage) in [
-            (OPCODE_LIST2, OpcodeStage::List2),
-            (OPCODE_LIST3, OpcodeStage::List3),
-        ] {
-            if let Some(entry) = tags.get_entry(tag)
-                && let Value::Undefined(bytes) | Value::Byte(bytes) = &entry.value
-            {
-                out.extend(parse_stage(bytes, stage));
-            }
-        }
-        out
+        read_from_ifd(&tags)
     }))
     .unwrap_or_default()
 }

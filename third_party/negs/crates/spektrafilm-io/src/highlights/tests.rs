@@ -215,3 +215,29 @@ fn a_sky_blown_in_two_channels_turns_neutral() {
     let out: Vec<f32> = (0..3).map(|c| if c == 0 { p[0] } else { linear_estimate(p, c, 0b110, recon) }).collect();
     assert!(out.iter().all(|&v| (v - 1.6).abs() < 1e-6), "{out:?}");
 }
+
+#[test]
+fn new_scaled_matches_unscaled_bit_for_bit() {
+    for wb in [
+        RawWhiteBalance::default(),
+        RawWhiteBalance { mode: crate::RawWhiteBalanceMode::Custom, temperature: 3400.0, tint: 1.08, ..Default::default() },
+    ] {
+        let mut raw = bayer(128, 72, 0.969, scene);
+        crate::white_balance::prepare(&mut raw, wb).unwrap();
+        let unscaled = Highlights::new(&raw, wb, &[]);
+        let mut scaled_raw = raw.clone();
+        scaled_raw.apply_scaling().unwrap();
+        let scaled = Highlights::new_scaled(&scaled_raw, wb, &[]);
+        for c in 0..3 {
+            assert_eq!(unscaled.clip[c].to_bits(), scaled.clip[c].to_bits(), "clip[{c}]");
+            assert_eq!(unscaled.wb[c].to_bits(), scaled.wb[c].to_bits(), "wb[{c}]");
+        }
+        let r1 = unscaled.recon.expect("unscaled recon");
+        let r2 = scaled.recon.expect("scaled recon");
+        for c in 0..3 {
+            assert_eq!(r1.chroma[c].to_bits(), r2.chroma[c].to_bits(), "chroma[{c}]");
+            assert_eq!(r1.white[c].to_bits(), r2.white[c].to_bits(), "white[{c}]");
+            assert_eq!(r1.correction[c].to_bits(), r2.correction[c].to_bits(), "correction[{c}]");
+        }
+    }
+}

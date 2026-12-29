@@ -2018,13 +2018,15 @@ impl Session {
                 Ok(json!({}))
             }
             Command::ReleaseFilmCache => {
-                // Silvr: a clip's develop ends with this, so its unused prefetch
-                // and its kept glare field go too.
+                // Silvr: a clip's develop or editor session ends with this, so
+                // its unused prefetch, kept glare field, and pooled GPU scratch
+                // buffers all go too (0 MiB idle VRAM).
                 self.prefetch = None;
-                let bytes = self
-                    .backend
-                    .as_ref()
-                    .map_or(0, |backend| backend.release_film_cache() + backend.release_glare_cache());
+                let bytes = self.backend.as_ref().map_or(0, |backend| {
+                    backend.release_film_cache()
+                        + backend.release_glare_cache()
+                        + backend.release_image_pool()
+                });
                 Ok(json!({"released_bytes": bytes}))
             }
             Command::ProcessStats => Ok(process_stats(self.backend.as_deref().map(|b| b.name()))),

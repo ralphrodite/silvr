@@ -151,23 +151,83 @@ impl ImageBuf {
         }
         let src = &self.data;
         let mut data = vec![ZERO; src.len()];
-        data.par_chunks_exact_mut(dw * 3)
-            .enumerate()
-            .for_each(|(dy, row)| {
-                for dx in 0..dw {
-                    let (sx, sy) = match exif_orientation {
-                        2 => (w - 1 - dx, dy),
-                        3 => (w - 1 - dx, h - 1 - dy),
-                        4 => (dx, h - 1 - dy),
-                        5 => (dy, dx),
-                        6 => (dy, h - 1 - dx),
-                        7 => (w - 1 - dy, h - 1 - dx),
-                        _ => (w - 1 - dy, dx), // 8
-                    };
-                    let si = (sy * w + sx) * 3;
-                    row[dx * 3..dx * 3 + 3].copy_from_slice(&src[si..si + 3]);
-                }
-            });
+        if !swap {
+            data.par_chunks_exact_mut(dw * 3)
+                .enumerate()
+                .for_each(|(dy, row)| {
+                    for dx in 0..dw {
+                        let (sx, sy) = match exif_orientation {
+                            2 => (w - 1 - dx, dy),
+                            3 => (w - 1 - dx, h - 1 - dy),
+                            _ => (dx, h - 1 - dy), // 4
+                        };
+                        let si = (sy * w + sx) * 3;
+                        row[dx * 3..dx * 3 + 3].copy_from_slice(&src[si..si + 3]);
+                    }
+                });
+        } else {
+            // 32×32 tiles (~12 KB) keep destination writes L1-resident while
+            // iterating `ly` innermost so source reads stay contiguous along
+            // cache lines instead of striding by a full row per pixel.
+            const TILE: usize = 32;
+            let row_len = dw * 3;
+            data.par_chunks_mut(row_len * TILE)
+                .enumerate()
+                .for_each(|(band_idx, band)| {
+                    let dy0 = band_idx * TILE;
+                    let th = (dh - dy0).min(TILE);
+                    for dx0 in (0..dw).step_by(TILE) {
+                        let tw = (dw - dx0).min(TILE);
+                        match exif_orientation {
+                            5 => {
+                                for lx in 0..tw {
+                                    let dx = dx0 + lx;
+                                    let src_row = dx * w;
+                                    for ly in 0..th {
+                                        let si = (src_row + dy0 + ly) * 3;
+                                        let di = ly * row_len + dx * 3;
+                                        band[di..di + 3].copy_from_slice(&src[si..si + 3]);
+                                    }
+                                }
+                            }
+                            6 => {
+                                for lx in 0..tw {
+                                    let dx = dx0 + lx;
+                                    let src_row = (h - 1 - dx) * w;
+                                    for ly in 0..th {
+                                        let si = (src_row + dy0 + ly) * 3;
+                                        let di = ly * row_len + dx * 3;
+                                        band[di..di + 3].copy_from_slice(&src[si..si + 3]);
+                                    }
+                                }
+                            }
+                            7 => {
+                                for lx in 0..tw {
+                                    let dx = dx0 + lx;
+                                    let src_row = (h - 1 - dx) * w;
+                                    for ly in 0..th {
+                                        let si = (src_row + (w - 1 - (dy0 + ly))) * 3;
+                                        let di = ly * row_len + dx * 3;
+                                        band[di..di + 3].copy_from_slice(&src[si..si + 3]);
+                                    }
+                                }
+                            }
+                            _ => {
+                                // 8
+                                for lx in 0..tw {
+                                    let dx = dx0 + lx;
+                                    let src_row = dx * w;
+                                    for ly in 0..th {
+                                        let si = (src_row + (w - 1 - (dy0 + ly))) * 3;
+                                        let di = ly * row_len + dx * 3;
+                                        band[di..di + 3].copy_from_slice(&src[si..si + 3]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         Self {
             width: dw as u32,
             height: dh as u32,
@@ -359,6 +419,45 @@ mod tests {
         let r = ImageBuf::new(0, 5).rotated_cw(1);
         assert_eq!((r.width, r.height), (5, 0));
         assert!(r.data.is_empty());
+    }
+
+    #[test]
+    fn test_orient_tiled_matches_naive_across_sizes() {
+        for &(w, h) in &[(1u32, 1u32), (3, 5), (31, 33), (32, 32), (65, 97)] {
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    data.push(from_f64(x as f64));
+                    data.push(from_f64(y as f64));
+                    data.push(from_f64((y * w + x) as f64));
+                }
+            }
+            let src = ImageBuf::from_data(w, h, data);
+            for tag in 1u16..=8 {
+                let got = src.clone().oriented(tag);
+                let (ew, eh) = if tag >= 5 { (h, w) } else { (w, h) };
+                assert_eq!((got.width, got.height), (ew, eh), "size ({w},{h}) tag={tag}");
+                for dy in 0..eh as usize {
+                    for dx in 0..ew as usize {
+                        let (sx, sy) = match tag {
+                            1 => (dx, dy),
+                            2 => (w as usize - 1 - dx, dy),
+                            3 => (w as usize - 1 - dx, h as usize - 1 - dy),
+                            4 => (dx, h as usize - 1 - dy),
+                            5 => (dy, dx),
+                            6 => (dy, h as usize - 1 - dx),
+                            7 => (w as usize - 1 - dy, h as usize - 1 - dx),
+                            _ => (w as usize - 1 - dy, dx),
+                        };
+                        assert_eq!(
+                            got.get(dx as u32, dy as u32),
+                            src.get(sx as u32, sy as u32),
+                            "size ({w},{h}) tag={tag} at ({dx},{dy})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

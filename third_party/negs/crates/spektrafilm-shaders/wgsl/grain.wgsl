@@ -44,8 +44,12 @@ struct Params {
     tile_origin_y: u32,
     full_width: u32,
     luma_grain: f32,
-    _pad0: u32,
+    // Offset in `curves` to 256×3 packed `(lo | (hi << 16))` bracket entries,
+    // or 0 to fall back to the full `[0, n_samples - 1]` binary search.
+    curve_lut_offset: u32,
     _pad1: u32,
+    // Per-channel `256.0 / (x_last - x0)` (.xyz) when the bracket table is valid, else 0.
+    curve_inv_span: vec4<f32>,
     layers: array<LayerParams, 16>,
 }
 
@@ -364,6 +368,16 @@ fn locate_curve(x: f32, ch: u32) -> CurvePos {
     }
     var lo = 0u;
     var hi = k - 1u;
+    let inv_span = params.curve_inv_span[ch];
+    if params.curve_lut_offset != 0u && inv_span > 0.0 {
+        let t_bin = (x - curves[ch]) * inv_span;
+        if t_bin >= 0.0 {
+            let bin = min(u32(t_bin), 255u);
+            let packed = bitcast<u32>(curves[params.curve_lut_offset + bin * 3u + ch]);
+            lo = packed & 0xffffu;
+            hi = packed >> 16u;
+        }
+    }
     while hi - lo > 1u {
         let mid = (lo + hi) / 2u;
         if curves[mid * 3u + ch] <= x {

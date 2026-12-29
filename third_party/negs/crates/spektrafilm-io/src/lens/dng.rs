@@ -57,17 +57,44 @@ pub(super) fn read(src: &RawSource) -> Option<Profile> {
     Some(Profile { source: Source::Dng, model: Model::Dng(opcodes) })
 }
 
-/// Reads both `OpcodeList3` (lens warp/vignette) and `OpcodeList2` (`GainMap`s)
-/// from `VirtualDngRawTags` in one decoder/IFD parse.
-pub(super) fn read_profile_and_gain_maps(src: &RawSource) -> (Option<Profile>, Option<GainMaps>) {
+/// Reads `OpcodeList3` (lens warp/vignette), `OpcodeList2` (`GainMap`s),
+/// upstream `gain_map::GainMap`s, and EXIF orientation from a DNG in one
+/// `rawler::get_decoder` pass.
+pub(super) struct DngSideData {
+    pub profile: Option<Profile>,
+    pub lens_gain_maps: Option<GainMaps>,
+    pub raw_gain_maps: Vec<crate::gain_map::GainMap>,
+    pub orientation: Option<u16>,
+}
+
+pub(super) fn read_dng_side_data(src: &RawSource) -> DngSideData {
     if !crate::raw::is_dng(src.buf()) {
-        return (None, None);
+        return DngSideData {
+            profile: None,
+            lens_gain_maps: None,
+            raw_gain_maps: Vec::new(),
+            orientation: None,
+        };
     }
     let Ok(decoder) = rawler::get_decoder(src) else {
-        return (None, None);
+        return DngSideData {
+            profile: None,
+            lens_gain_maps: None,
+            raw_gain_maps: Vec::new(),
+            orientation: None,
+        };
     };
+    let orientation = decoder
+        .raw_metadata(src, &rawler::decoders::RawDecodeParams::default())
+        .ok()
+        .and_then(|m| m.exif.orientation);
     let Ok(Some(tags)) = decoder.ifd(WellKnownIFD::VirtualDngRawTags) else {
-        return (None, None);
+        return DngSideData {
+            profile: None,
+            lens_gain_maps: None,
+            raw_gain_maps: Vec::new(),
+            orientation,
+        };
     };
     let bytes_for = |tag: u16| match &tags.get_entry(tag)?.value {
         Value::Undefined(b) | Value::Byte(b) => Some(b.as_slice()),
@@ -76,8 +103,14 @@ pub(super) fn read_profile_and_gain_maps(src: &RawSource) -> (Option<Profile>, O
     let profile = bytes_for(OPCODE_LIST3)
         .and_then(parse)
         .map(|opcodes| Profile { source: Source::Dng, model: Model::Dng(opcodes) });
-    let gain_maps = bytes_for(OPCODE_LIST2).and_then(parse_gain_maps);
-    (profile, gain_maps)
+    let lens_gain_maps = bytes_for(OPCODE_LIST2).and_then(parse_gain_maps);
+    let raw_gain_maps = crate::gain_map::read_from_ifd(&tags);
+    DngSideData {
+        profile,
+        lens_gain_maps,
+        raw_gain_maps,
+        orientation,
+    }
 }
 
 fn read_opcode_list(src: &RawSource, tag: u16) -> Option<Vec<u8>> {

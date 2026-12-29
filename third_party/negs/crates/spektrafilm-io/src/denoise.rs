@@ -55,34 +55,73 @@ pub fn chroma(image: &mut ImageBuf, strength: u8) -> Option<ChromaReport> {
     if s == 0.0 || w < 8 || h < 8 {
         return None;
     }
-    let n = w * h;
-    let mut y = vec![0f32; n];
-    let mut cb = vec![0f32; n];
-    let mut cr = vec![0f32; n];
-    image
-        .data
-        .par_chunks(3)
-        .zip(y.par_iter_mut())
-        .zip(cb.par_iter_mut())
-        .zip(cr.par_iter_mut())
-        .for_each(|(((p, y), cb), cr)| {
-            let e = [encode(to_f32(p[0])), encode(to_f32(p[1])), encode(to_f32(p[2]))];
-            *y = LUMA[0] * e[0] + LUMA[1] * e[1] + LUMA[2] * e[2];
-            *cb = e[2] - *y;
-            *cr = e[0] - *y;
-        });
 
-    let luma_noise = noise_sigma(&y, w, h);
-    let chroma_noise = 0.5 * (noise_sigma(&cb, w, h) + noise_sigma(&cr, w, h));
+    // Measure noise directly from every 8th row first (bit-identical to running
+    // `noise_sigma` on the full encoded planes) so clean/flat frames skip all
+    // three full-resolution plane allocations.
+    let (luma_noise, chroma_noise) = noise_sigmas_from_rgb(&image.data, w, h);
     let applied = s * (chroma_noise / FULL_EFFECT_NOISE).clamp(0.0, 1.0);
     let radius = ((RADIUS_AT_4000 * w.max(h) as f32 / 4000.0).round() as usize).max(2);
     let report = ChromaReport { luma_noise, chroma_noise, applied, radius };
     if applied <= 0.0 {
         return Some(report);
     }
+
+    let n = w * h;
+    let (lw, lh) = (w.div_ceil(SCALE), h.div_ceil(SCALE));
+    let mut y = vec![0f32; n];
+    let mut cb = vec![0f32; n];
+    let mut cr = vec![0f32; n];
+    let mut small_y = vec![0f32; lw * lh];
+    let mut small_cb = vec![0f32; lw * lh];
+    let mut small_cr = vec![0f32; lw * lh];
+
+    // Encode full-size Y/Cb/Cr and immediately accumulate the SCALE×SCALE
+    // shrunk blocks per 4-row strip while the strip is still hot in cache,
+    // preserving the exact row-by-row summation order of `shrink()`.
+    let strip_elems = w * SCALE;
+    image
+        .data
+        .par_chunks(strip_elems * 3)
+        .zip(y.par_chunks_mut(strip_elems))
+        .zip(cb.par_chunks_mut(strip_elems))
+        .zip(cr.par_chunks_mut(strip_elems))
+        .zip(small_y.par_chunks_mut(lw))
+        .zip(small_cb.par_chunks_mut(lw))
+        .zip(small_cr.par_chunks_mut(lw))
+        .for_each(|((((((src_strip, y_strip), cb_strip), cr_strip), sy_row), scb_row), scr_row)| {
+            let strip_rows = y_strip.len() / w;
+            for (((p, yv), cbv), crv) in src_strip
+                .chunks_exact(3)
+                .zip(y_strip.iter_mut())
+                .zip(cb_strip.iter_mut())
+                .zip(cr_strip.iter_mut())
+            {
+                let e = [encode(to_f32(p[0])), encode(to_f32(p[1])), encode(to_f32(p[2]))];
+                *yv = LUMA[0] * e[0] + LUMA[1] * e[1] + LUMA[2] * e[2];
+                *cbv = e[2] - *yv;
+                *crv = e[0] - *yv;
+            }
+            for lx in 0..lw {
+                let c0 = SCALE * lx;
+                let c1 = (c0 + SCALE).min(w);
+                let inv = (strip_rows * (c1 - c0)) as f32;
+                let (mut sum_y, mut sum_cb, mut sum_cr) = (0.0f32, 0.0f32, 0.0f32);
+                for r in 0..strip_rows {
+                    let row_off = r * w;
+                    sum_y += y_strip[row_off + c0..row_off + c1].iter().sum::<f32>();
+                    sum_cb += cb_strip[row_off + c0..row_off + c1].iter().sum::<f32>();
+                    sum_cr += cr_strip[row_off + c0..row_off + c1].iter().sum::<f32>();
+                }
+                sy_row[lx] = sum_y / inv;
+                scb_row[lx] = sum_cb / inv;
+                scr_row[lx] = sum_cr / inv;
+            }
+        });
+
     // Trust a luma edge once it stands clear of luma's own noise.
     let eps = (2.0 * luma_noise).powi(2) + 1e-6;
-    let (lw, lh, coefficients) = fast_guided(&y, &[&cb, &cr], w, h, radius, eps);
+    let coefficients = fast_guided_shrunk(&small_y, &small_cb, &small_cr, lw, lh, radius, eps);
     let (columns, rows) = (taps(w, lw), taps(h, lh));
 
     // One pass: each row's coefficients interpolated from the small grid, applied
@@ -125,19 +164,7 @@ pub fn chroma(image: &mut ImageBuf, strength: u8) -> Option<ChromaReport> {
     Some(report)
 }
 
-/// A robust estimate of a plane's noise σ: the median absolute difference
-/// between horizontal neighbours, on every eighth row and every other pair,
-/// scaled to a Gaussian σ. Edges and texture are a minority of differences, so
-/// the median mostly sees noise.
-fn noise_sigma(plane: &[f32], w: usize, h: usize) -> f32 {
-    let mut diffs: Vec<f32> = (0..h)
-        .step_by(8)
-        .flat_map(|row| {
-            let line = &plane[row * w..(row + 1) * w];
-            line.chunks_exact(2).map(|p| (p[1] - p[0]).abs())
-        })
-        .filter(|d| d.is_finite())
-        .collect();
+fn median_sigma(mut diffs: Vec<f32>) -> f32 {
     if diffs.is_empty() {
         return 0.0;
     }
@@ -146,63 +173,91 @@ fn noise_sigma(plane: &[f32], w: usize, h: usize) -> f32 {
     1.4826 * *median / std::f32::consts::SQRT_2
 }
 
-/// He and Sun's fast guided filter, its first half: the linear coefficients
-/// (a, b) of each input against the guide, smoothed, on a copy [SCALE] times
-/// smaller (lw × lh, returned with them). The caller applies q = a·guide + b
-/// at full size with the coefficients interpolated ([taps]).
-#[allow(clippy::type_complexity)]
-fn fast_guided(
-    guide: &[f32],
-    inputs: &[&[f32]],
+/// Robust noise σ of `(luma, chroma)` measured directly from every 8th row and
+/// every other horizontal pixel pair of `rgb`, bit-identical to encoding the
+/// full planes and running `noise_sigma` on each.
+fn noise_sigmas_from_rgb(
+    rgb: &[spektrafilm_math::precision::Scalar],
     w: usize,
     h: usize,
+) -> (f32, f32) {
+    let pairs_per_row = w / 2;
+    let n_rows = h.div_ceil(8);
+    let cap = n_rows * pairs_per_row;
+    let mut dy = Vec::with_capacity(cap);
+    let mut dcb = Vec::with_capacity(cap);
+    let mut dcr = Vec::with_capacity(cap);
+    let ycbcr = |p: &[spektrafilm_math::precision::Scalar]| {
+        let e0 = encode(to_f32(p[0]));
+        let e1 = encode(to_f32(p[1]));
+        let e2 = encode(to_f32(p[2]));
+        let y = LUMA[0] * e0 + LUMA[1] * e1 + LUMA[2] * e2;
+        (y, e2 - y, e0 - y)
+    };
+    for row in (0..h).step_by(8) {
+        let line = &rgb[row * w * 3..(row + 1) * w * 3];
+        for pair in line.chunks_exact(6) {
+            let (y0, cb0, cr0) = ycbcr(&pair[0..3]);
+            let (y1, cb1, cr1) = ycbcr(&pair[3..6]);
+            let y_diff = (y1 - y0).abs();
+            if y_diff.is_finite() {
+                dy.push(y_diff);
+            }
+            let cb_diff = (cb1 - cb0).abs();
+            if cb_diff.is_finite() {
+                dcb.push(cb_diff);
+            }
+            let cr_diff = (cr1 - cr0).abs();
+            if cr_diff.is_finite() {
+                dcr.push(cr_diff);
+            }
+        }
+    }
+    let (luma_noise, (cb_noise, cr_noise)) = rayon::join(
+        || median_sigma(dy),
+        || rayon::join(|| median_sigma(dcb), || median_sigma(dcr)),
+    );
+    (luma_noise, 0.5 * (cb_noise + cr_noise))
+}
+
+/// He and Sun's fast guided filter on already-shrunk `(small_guide, small_cb,
+/// small_cr)` planes (`lw × lh`). Solves `cb` and `cr` concurrently.
+#[allow(clippy::type_complexity)]
+fn fast_guided_shrunk(
+    small_guide: &[f32],
+    small_cb: &[f32],
+    small_cr: &[f32],
+    lw: usize,
+    lh: usize,
     radius: usize,
     eps: f32,
-) -> (usize, usize, Vec<(Vec<f32>, Vec<f32>)>) {
-    let (lw, lh) = (w.div_ceil(SCALE), h.div_ceil(SCALE));
+) -> [(Vec<f32>, Vec<f32>); 2] {
     let r = (radius / SCALE).max(1);
-    let small_guide = shrink(guide, w, h);
-    let mean_i = box_mean(&small_guide, lw, lh, r);
     let ii: Vec<f32> = small_guide.par_iter().map(|v| v * v).collect();
-    let var_i: Vec<f32> = box_mean(&ii, lw, lh, r)
+    let (mean_i, mean_ii) = rayon::join(
+        || box_mean(small_guide, lw, lh, r),
+        || box_mean(&ii, lw, lh, r),
+    );
+    let var_i: Vec<f32> = mean_ii
         .par_iter()
         .zip(&mean_i)
         .map(|(m2, m)| (m2 - m * m).max(0.0))
         .collect();
-    let coefficients = inputs
-        .iter()
-        .map(|input| {
-            let small = shrink(input, w, h);
-            let mean_p = box_mean(&small, lw, lh, r);
-            let ip: Vec<f32> = small_guide.par_iter().zip(&small).map(|(i, p)| i * p).collect();
-            let mean_ip = box_mean(&ip, lw, lh, r);
-            let a: Vec<f32> = (0..lw * lh)
-                .into_par_iter()
-                .map(|k| (mean_ip[k] - mean_i[k] * mean_p[k]) / (var_i[k] + eps))
-                .collect();
-            let b: Vec<f32> = (0..lw * lh).into_par_iter().map(|k| mean_p[k] - a[k] * mean_i[k]).collect();
-            (box_mean(&a, lw, lh, r), box_mean(&b, lw, lh, r))
-        })
-        .collect();
-    (lw, lh, coefficients)
-}
-
-/// A copy [SCALE] times smaller: each pixel the mean of its block (fewer at the edges).
-fn shrink(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let (lw, lh) = (w.div_ceil(SCALE), h.div_ceil(SCALE));
-    let mut out = vec![0f32; lw * lh];
-    out.par_chunks_mut(lw).enumerate().for_each(|(ly, line)| {
-        let rows = SCALE * ly..(SCALE * ly + SCALE).min(h);
-        for (lx, v) in line.iter_mut().enumerate() {
-            let cols = SCALE * lx..(SCALE * lx + SCALE).min(w);
-            let mut sum = 0.0;
-            for y in rows.clone() {
-                sum += src[y * w + cols.start..y * w + cols.end].iter().sum::<f32>();
-            }
-            *v = sum / (rows.len() * cols.len()) as f32;
-        }
-    });
-    out
+    let solve = |small: &[f32]| {
+        let ip: Vec<f32> = small_guide.par_iter().zip(small).map(|(i, p)| i * p).collect();
+        let (mean_p, mean_ip) = rayon::join(
+            || box_mean(small, lw, lh, r),
+            || box_mean(&ip, lw, lh, r),
+        );
+        let a: Vec<f32> = (0..lw * lh)
+            .into_par_iter()
+            .map(|k| (mean_ip[k] - mean_i[k] * mean_p[k]) / (var_i[k] + eps))
+            .collect();
+        let b: Vec<f32> = (0..lw * lh).into_par_iter().map(|k| mean_p[k] - a[k] * mean_i[k]).collect();
+        rayon::join(|| box_mean(&a, lw, lh, r), || box_mean(&b, lw, lh, r))
+    };
+    let (cb_coeff, cr_coeff) = rayon::join(|| solve(small_cb), || solve(small_cr));
+    [cb_coeff, cr_coeff]
 }
 
 /// Where each of `n` full-size positions falls on an `ln`-long grid [SCALE]

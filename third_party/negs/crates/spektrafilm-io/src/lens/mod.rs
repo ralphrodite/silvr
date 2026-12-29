@@ -131,29 +131,62 @@ pub(crate) fn read_profile_from(src: &rawler::rawsource::RawSource) -> Option<Pr
     .and_then(Profile::effective)
 }
 
-pub(crate) fn read_profile_and_gain_maps_from(
-    src: &rawler::rawsource::RawSource,
-) -> (Option<Profile>, Option<GainMaps>) {
+pub(crate) struct RawSideData {
+    pub profile: Option<Profile>,
+    pub lens_gain_maps: Option<GainMaps>,
+    pub raw_gain_maps: Vec<crate::gain_map::GainMap>,
+    pub orientation: Option<u16>,
+}
+
+pub(crate) fn read_side_data_from(src: &rawler::rawsource::RawSource) -> RawSideData {
     // rawler's parsers guard against malformed files with panics in places.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let buf = src.buf();
         if buf.starts_with(b"FUJIFILM") {
-            return (vendor::fujifilm(src), None);
+            return RawSideData {
+                profile: vendor::fujifilm(src),
+                lens_gain_maps: None,
+                raw_gain_maps: Vec::new(),
+                orientation: None,
+            };
         }
         // Panasonic's TIFF magic is 0x55; Olympus's is "RO" or "RS".
         if buf.starts_with(b"IIU\0") {
-            return (vendor::panasonic(src), None);
+            return RawSideData {
+                profile: vendor::panasonic(src),
+                lens_gain_maps: None,
+                raw_gain_maps: Vec::new(),
+                orientation: None,
+            };
         }
         if matches!(buf.get(0..4), Some(b"IIRO" | b"IIRS" | b"MMOR")) {
-            return (vendor::olympus(src), None);
+            return RawSideData {
+                profile: vendor::olympus(src),
+                lens_gain_maps: None,
+                raw_gain_maps: Vec::new(),
+                orientation: None,
+            };
         }
-        let (dng_profile, gain_maps) = dng::read_profile_and_gain_maps(src);
-        let profile = dng_profile.or_else(|| vendor::sony(src));
-        (profile, gain_maps)
+        let dng = dng::read_dng_side_data(src);
+        let profile = dng.profile.or_else(|| vendor::sony(src));
+        RawSideData {
+            profile,
+            lens_gain_maps: dng.lens_gain_maps,
+            raw_gain_maps: dng.raw_gain_maps,
+            orientation: dng.orientation,
+        }
     }))
     .ok()
-    .map(|(profile, gain_maps)| (profile.and_then(Profile::effective), gain_maps))
-    .unwrap_or((None, None))
+    .map(|mut data| {
+        data.profile = data.profile.and_then(Profile::effective);
+        data
+    })
+    .unwrap_or(RawSideData {
+        profile: None,
+        lens_gain_maps: None,
+        raw_gain_maps: Vec::new(),
+        orientation: None,
+    })
 }
 
 /// Apply `profile` to a developed, unoriented image in place. `area` places a

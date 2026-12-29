@@ -243,6 +243,20 @@ impl MergeDng {
 
         let raw_strip = &bytes[strip_offset..strip_offset + strip_bytes];
         let mut pixels = vec![0u16; width * height];
+        #[cfg(target_endian = "little")]
+        {
+            debug_assert_eq!(raw_strip.len(), pixels.len() * 2);
+            // SAFETY: `raw_strip` is `pixels.len() * 2` bytes, `pixels` is newly
+            // allocated (non-overlapping), and `u8` has alignment 1.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw_strip.as_ptr(),
+                    pixels.as_mut_ptr().cast::<u8>(),
+                    raw_strip.len(),
+                );
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
         for (dst, src) in pixels.iter_mut().zip(raw_strip.chunks_exact(2)) {
             *dst = u16::from_le_bytes([src[0], src[1]]);
         }
@@ -379,7 +393,24 @@ impl MergeDng {
         let strip_end = self.strip_offset + samples.len() * 2;
         ensure!(strip_end <= orig.len(), "Merged strip out of bounds");
 
-        let mut out = (**orig).clone();
+        // Assemble directly from header prefix + merged samples + trailing bytes
+        // without cloning and overwriting the 24+ MB dead raw pixel strip.
+        let mut out = Vec::with_capacity(orig.len());
+        out.extend_from_slice(&orig[..self.strip_offset]);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u16` has no padding bytes and `u8` has alignment 1.
+            let sample_bytes = unsafe {
+                std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2)
+            };
+            out.extend_from_slice(sample_bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&orig[strip_end..]);
+
         let mut put_bytes = |at: usize, bytes: &[u8]| -> Result<()> {
             let end = at + bytes.len();
             ensure!(
@@ -407,10 +438,6 @@ impl MergeDng {
             put_bytes(self.white_level_at, &65535u32.to_le_bytes())?;
         }
 
-        let strip_dst = &mut out[self.strip_offset..strip_end];
-        for (dst, &s) in strip_dst.chunks_exact_mut(2).zip(samples.iter()) {
-            dst.copy_from_slice(&s.to_le_bytes());
-        }
         Ok(out)
     }
 }
@@ -957,83 +984,103 @@ fn compute_ghost_scores(frames: &[&MergeDng], ratios: &[f32], shifts: &[&TileShi
         .collect();
     let inverse: Vec<f32> = ratios.iter().map(|&r| 1.0 / r).collect();
     let mut scores: Vec<Vec<u8>> = (1..n).map(|_| vec![0u8; qw * qh]).collect();
+    if n <= 1 || qw == 0 || qh == 0 {
+        return scores;
+    }
 
-    for (fi, frame_scores) in scores.iter_mut().enumerate() {
-        let f_idx = fi + 1;
-        let ref_dng = frames[0];
-        let frm_dng = frames[f_idx];
-        let shift = shifts[fi];
-        let rpx = &ref_dng.pixels;
-        let fpx = &frm_dng.pixels;
-        let rb = ref_dng.black;
-        let fb = frm_dng.black;
-        let sat0 = sat[0];
-        let satf = sat[f_idx];
-        let slope0 = ref_dng.noise_slope;
-        let floor0 = ref_dng.noise_floor;
-        let slopef = frm_dng.noise_slope;
-        let floorf = frm_dng.noise_floor;
-        let inv = inverse[f_idx];
+    let ref_dng = frames[0];
+    let rpx = &ref_dng.pixels;
+    let rb = ref_dng.black;
+    let sat0 = sat[0];
+    let slope0 = ref_dng.noise_slope;
+    let floor0 = ref_dng.noise_floor;
 
-        frame_scores
-            .par_chunks_exact_mut(qw)
-            .enumerate()
-            .for_each(|(qy, row_scores)| {
+    // Transpose mutable row slices per quad-row so each Rayon worker computes
+    // the reference quad's `(v0, ok0, var0)` ONCE per row (L1/L2-hot) and
+    // scores all non-reference burst frames against it in a single ref pass.
+    let n_alt = n - 1;
+    let mut rows_by_qy: Vec<Vec<&mut [u8]>> = (0..qh).map(|_| Vec::with_capacity(n_alt)).collect();
+    for frame_scores in &mut scores {
+        for (qy, row) in frame_scores.chunks_exact_mut(qw).enumerate() {
+            rows_by_qy[qy].push(row);
+        }
+    }
+
+    rows_by_qy
+        .into_par_iter()
+        .enumerate()
+        .for_each_init(
+            || (vec![[0.0f32; 4]; qw], vec![[false; 4]; qw], vec![[0.0f32; 4]; qw]),
+            |(v0_row, ok0_row, var0_row), (qy, mut frame_rows)| {
                 let y = 2 * qy;
                 let tile_row = (qy / TILE).min(tiles_y - 1) * tiles_x;
-                let mut v0 = [0.0f32; 4];
-                let mut ok0 = [false; 4];
-                let mut var0 = [0.0f32; 4];
-                let mut vf = [0.0f32; 4];
-
                 for qx in 0..qw {
                     let x = 2 * qx;
-                    let tile = tile_row + (qx / TILE).min(tiles_x - 1);
                     for k in 0..4 {
                         let v = f32::from(rpx[(y + (k >> 1)) * w + x + (k & 1)]) - rb[k];
-                        v0[k] = v;
-                        ok0[k] = v < sat0[k];
-                        var0[k] = (slope0 * v.max(0.0) + floor0).max(0.25);
+                        v0_row[qx][k] = v;
+                        ok0_row[qx][k] = v < sat0[k];
+                        var0_row[qx][k] = (slope0 * v.max(0.0) + floor0).max(0.25);
                     }
-                    let xx = x as isize + 2 * shift.dx[tile];
-                    let yy = y as isize + 2 * shift.dy[tile];
-                    if xx < 0 || yy < 0 || xx + 1 >= w as isize || yy + 1 >= h as isize {
-                        row_scores[qx] = 0;
-                        continue;
-                    }
-                    let xx = xx as usize;
-                    let yy = yy as usize;
-                    let mut ok_mask = 0u8;
-                    let mut ok_count = 0usize;
-                    for k in 0..4 {
-                        let v = f32::from(fpx[(yy + (k >> 1)) * w + xx + (k & 1)]) - fb[k];
-                        vf[k] = v;
-                        if v < satf[k] {
-                            ok_mask |= 1 << k;
-                            ok_count += 1;
-                        }
-                    }
-                    if ok_count == 0 {
-                        row_scores[qx] = 0;
-                        continue;
-                    }
-                    let mut d = 0.0f32;
-                    for k in 0..4 {
-                        if (ok_mask & (1 << k)) == 0 {
+                }
+                let mut vf = [0.0f32; 4];
+                for (fi, row_scores) in frame_rows.iter_mut().enumerate() {
+                    let f_idx = fi + 1;
+                    let frm_dng = frames[f_idx];
+                    let shift = shifts[fi];
+                    let fpx = &frm_dng.pixels;
+                    let fb = frm_dng.black;
+                    let satf = sat[f_idx];
+                    let slopef = frm_dng.noise_slope;
+                    let floorf = frm_dng.noise_floor;
+                    let inv = inverse[f_idx];
+
+                    for qx in 0..qw {
+                        let x = 2 * qx;
+                        let tile = tile_row + (qx / TILE).min(tiles_x - 1);
+                        let xx = x as isize + 2 * shift.dx[tile];
+                        let yy = y as isize + 2 * shift.dy[tile];
+                        if xx < 0 || yy < 0 || xx + 1 >= w as isize || yy + 1 >= h as isize {
+                            row_scores[qx] = 0;
                             continue;
                         }
-                        let var_f = (slopef * vf[k].max(0.0) + floorf).max(0.25);
-                        let diff = if ok0[k] {
-                            vf[k] * inv - v0[k]
-                        } else {
-                            (vf[k] * inv - sat0[k]).min(0.0)
-                        };
-                        d += diff * diff / (var0[k] + var_f * inv * inv);
+                        let xx = xx as usize;
+                        let yy = yy as usize;
+                        let mut ok_mask = 0u8;
+                        let mut ok_count = 0usize;
+                        for k in 0..4 {
+                            let v = f32::from(fpx[(yy + (k >> 1)) * w + xx + (k & 1)]) - fb[k];
+                            vf[k] = v;
+                            if v < satf[k] {
+                                ok_mask |= 1 << k;
+                                ok_count += 1;
+                            }
+                        }
+                        if ok_count == 0 {
+                            row_scores[qx] = 0;
+                            continue;
+                        }
+                        let v0 = v0_row[qx];
+                        let ok0 = ok0_row[qx];
+                        let var0 = var0_row[qx];
+                        let mut d = 0.0f32;
+                        for k in 0..4 {
+                            if (ok_mask & (1 << k)) == 0 {
+                                continue;
+                            }
+                            let var_f = (slopef * vf[k].max(0.0) + floorf).max(0.25);
+                            let diff = if ok0[k] {
+                                vf[k] * inv - v0[k]
+                            } else {
+                                (vf[k] * inv - sat0[k]).min(0.0)
+                            };
+                            d += diff * diff / (var0[k] + var_f * inv * inv);
+                        }
+                        row_scores[qx] = ((d / ok_count as f32 * SCORE_STEPS).round() as usize).min(255) as u8;
                     }
-                    row_scores[qx] = ((d / ok_count as f32 * SCORE_STEPS).round() as usize).min(255) as u8;
                 }
-            });
-    }
+            },
+        );
     scores
 }
 

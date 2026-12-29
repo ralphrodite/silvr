@@ -26,7 +26,10 @@ Silvr's engine modifications, made here directly:
 - **RAW HDR merge:** `spektrafilm-io/src/raw_merge.rs` (streaming merge during the burst) and
   the `merge_start`, `merge_frame`, `merge_cancel` and `merge_finish` commands in
   `spektrafilm-native/src/main.rs`, which pre-decode the merged frame for the next render
-  (`PredecodedSource`) and drop the session's caches for it (`invalidate_path`).
+  (`PredecodedSource`) and drop the session's caches for it (`invalidate_path`). Strip unpack
+  and `build_merged_dng_bytes` use bulk little-endian copies without cloning the dead reference
+  pixel strip, and `compute_ghost_scores` scores all non-reference frames in one pass per
+  reference quad row.
 - **Handheld long exposure** (`docs/plan-handheld-long-exposure.md` in Silvr):
   `StreamingLongExposure` and `merge_files_long` in `raw_merge.rs`, a second merge mode for a
   burst of short frames that adds up to one slow speed. Each frame is lined up by one global
@@ -39,9 +42,10 @@ Silvr's engine modifications, made here directly:
   GPU RGBA8 preview; no film histogram (`SILVR_FILM_HISTOGRAM`, Silvr has no tone graph);
   preview RGBA8 and display buffers are overwritten in place without `O_TRUNC`
   (`write_preview_in_place`); `render_key` JSON construction is skipped when neither
-  `retain_render_state` nor an explicit output path needs it. Upstream's bounded preview decode
-  runs only when a request or `SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS` asks for it, which Silvr
-  doesn't.
+  `retain_render_state` nor an explicit output path needs it; `release_film_cache` also calls
+  `ComputeBackend::release_image_pool` so pooled clip buffers drop to 0 MiB when idle. Upstream's
+  bounded preview decode runs only when a request or `SPEKTRAFILM_MAX_PREVIEW_SOURCE_PIXELS` asks
+  for it, which Silvr doesn't.
 - **Clip frames** (`spektrafilm-native/src/main.rs`): a render's `prefetch` names the next clip
   frame (its input, generation and params); once the render's film chain is on the GPU, negs
   decodes and chroma-denoises that frame on a `negs-prefetch` thread (`begin_prefetch`,
@@ -52,39 +56,52 @@ Silvr's engine modifications, made here directly:
   `timing_ms` (with `write`) and both render answers `prefetched` and `prefetching`.
 - **Chroma denoise** (`spektrafilm-io/src/denoise.rs`, `io.raw_chroma_denoise`): applied to a
   RAW as it is read (`load_source`), kept by presets, reusing per-thread row/band scratch
-  buffers across parallel iterations. Separate from upstream's scanner colour noise reduction,
-  which works on the scan.
-- **White balance:** a `cast` the camera matrix keeps (`white_balance.rs`, `wb_tests.rs`), the
-  dual-illuminant matrix interpolated by mired (`vendor/rawler/src/rawimage.rs`
-  `resolve_d65_color_matrix`, `chromatic_adaption.rs`, `imgop/develop.rs`), and `calibrate`
-  adapting to D65 for any white balance but As shot (`wb_target_cct`). Upstream's DNG
-  `AnalogBalance` correction (0.20.3) and deferred WB source reuse (0.22.1) are kept on top.
-- **DNG lens shading:** `spektrafilm-io/src/lens/{mod.rs,dng.rs,tests.rs}` and `src/lib.rs`
-  honour `io.lens_correction.enabled` and `keep_vignette` percent of light falloff
-  (`GainMaps::keeping_falloff`), converting the resulting `OpcodeList2` `GainMap`s into
-  upstream's `gain_map::GainMap` entries (`GainMaps::to_gain_maps`) so upstream's pre-demosaic
-  highlight reconstruction (`src/highlights.rs`) detects clipping before GainMaps and maps are
-  never applied twice. `read_profile_and_gain_maps_from` parses `OpcodeList2` and `OpcodeList3`
-  in a single DNG IFD pass, and `spektrafilm-io/src/gain_map.rs` hoists per-column axis LUTs
-  out of row loops with parallel CFA strip processing.
-- **JPEG:** `spektrafilm-io/src/jpeg_fast.rs`, a parallel strip encoder `save.rs` uses for JPEGs
-  (writing 300 DPI JFIF metadata to match upstream v0.22.1).
+  buffers across parallel iterations, measuring 8th-row noise σ directly from RGB before
+  allocating full-size planes, fusing Y/Cb/Cr encode with 4×4 `shrink` per 4-row strip, and
+  solving Cb/Cr guided filters concurrently via `rayon::join`. Separate from upstream's scanner
+  colour noise reduction, which works on the scan.
+- **White balance & RAW decode CPU speedups:** a `cast` the camera matrix keeps
+  (`white_balance.rs`, `wb_tests.rs`), the dual-illuminant matrix interpolated by mired
+  (`vendor/rawler/src/rawimage.rs` `resolve_d65_color_matrix`, `chromatic_adaption.rs`,
+  `imgop/develop.rs`), and `calibrate` adapting to D65 for any white balance but As shot
+  (`wb_target_cct`). Upstream's DNG `AnalogBalance` correction (0.20.3) and deferred WB source
+  reuse (0.22.1) are kept on top. Full-frame RAW develop scales sensor samples once before
+  `Highlights::new_scaled` (borrowing float strips directly instead of re-scaling up to 3×),
+  fuses `calibrate` + `white_balance::finish` per pixel (`calibrate_and_finish`, preserving exact
+  `f32 -> f64 -> f32` arithmetic), and `spektrafilm-math`'s `ImageBuf::oriented(5..=8)` uses a
+  32×32 cache-tiled parallel transpose. `spektrafilm-core/src/catalog.rs` loads film profiles in
+  parallel with Rayon.
+- **DNG lens shading:** `spektrafilm-io/src/lens/{mod.rs,dng.rs,tests.rs}`, `gain_map.rs`,
+  `bounded.rs`, and `src/lib.rs` honour `io.lens_correction.enabled` and `keep_vignette` percent
+  of light falloff (`GainMaps::keeping_falloff`), converting the resulting `OpcodeList2`
+  `GainMap`s into upstream's `gain_map::GainMap` entries (`GainMaps::to_gain_maps`) so
+  upstream's pre-demosaic highlight reconstruction (`src/highlights.rs`) detects clipping before
+  GainMaps and maps are never applied twice. `read_side_data_from` parses `OpcodeList2`,
+  `OpcodeList3`, raw `GainMap`s, and EXIF orientation in a single `rawler::get_decoder` pass, and
+  `spektrafilm-io/src/gain_map.rs` hoists per-column axis LUTs out of row loops with parallel CFA
+  strip processing.
+- **JPEG & EXIF:** `spektrafilm-io/src/jpeg_fast.rs`, a parallel strip encoder `save.rs` uses for
+  JPEGs (writing 300 DPI JFIF metadata to match upstream v0.22.1). `SaveOptions` and
+  `ImageMetadata` accept optional `image_description` and `software` IFD0 overrides so callers
+  write film/app tags in the single encode pass without a second full-file EXIF rewrite.
 - **GPU film chain, tuned on the Mali-G720** (`spektrafilm-gpu/src/wgpu_backend.rs` and
   `spektrafilm-shaders/wgsl`):
   - `H6` reduced-resolution broad blurs (`downsample_area.wgsl`, `upsample_bilinear_add.wgsl`,
-    `ReducedBlurGroup`): halation `scatter_tail` and bounces at `scale=2`/`4`, DIR couplers'
-    `dir_tail` at `scale=8`; `scatter_core` and `dir_size` stay full resolution. In a tiled
-    export these reduce each tile on its own, so tiles may not match a whole-frame export
-    bit for bit (Silvr doesn't use tiled export yet).
+    `ReducedBlurGroup`): halation `scatter_tail` (grouped by matching reduced scale) and bounces
+    at `scale=2`/`4`, DIR couplers' `dir_tail` at `scale=8`; `scatter_core` and `dir_size` stay
+    full resolution. In a tiled export these reduce each tile on its own, so tiles may not match
+    a whole-frame export bit for bit (Silvr doesn't use tiled export yet).
   - Compacted `SpectralTap` uniforms in `print_spectral` and `scan_spectral`
     (`MAX_SPECTRAL_TAPS = 128`).
   - Grain: contiguous unblurred sub-layers drawn in one pass (`grain.wgsl`,
-    `MAX_GRAIN_LAYERS = 16`, deduplicated `sample_binomial` branches) with upstream's tile
-    origin, so the grain is drawn per frame pixel; coalesced reads in `grain_sum_reduce.wgsl`
-    with upstream's exact integer sums; zero-radius `ref_blur` skipped (`ref_blur_effective`).
+    `MAX_GRAIN_LAYERS = 16`, deduplicated `sample_binomial` branches, 256-bin monotonic curve
+    bracket LUT in `locate_curve` [#11b]) with upstream's tile origin, so the grain is drawn per
+    frame pixel; coalesced reads in `grain_sum_reduce.wgsl` with upstream's exact integer sums;
+    zero-radius `ref_blur` skipped (`ref_blur_effective`).
   - Work groups capped at 128 threads on Mali (`preferred_max_workgroup_size`), and at 256 on
     Android Adreno as upstream does.
-  - Clip develop speed-ups (2026-12-03 & 2026-12-23), each rendering upstream's bits:
+  - Clip develop & still Class A speed-ups (2026-12-03, 2026-12-23 & 2026-12-27), each rendering
+    upstream's bits (0-ULP verified in `silvr_speed_tests`):
     - The density lookup (`density_curve_interp.wgsl` mode 2, `density_grid_mode`) guesses the
       knot from the mean step and walks to the one the bisect finds, for grids that never fall
       (every profile: evenly spaced to within 2e-5 of a step, which `is_uniform` rejects;
@@ -102,12 +119,29 @@ Silvr's engine modifications, made here directly:
       per-channel `post_scale` renormalization (skipping the separate `halation_renormalize`
       pass and gating full-res halation bounces with `active_ch`); `scatter_mix.wgsl`
       (`core_from_result`) skips the `scatter_core` blur dispatch when its radii are below the
-      effective blur threshold (`silvr_speed_tests`).
+      effective blur threshold; same-`r_scale` `scatter_tail` components share one
+      `ReducedBlurGroup`.
+    - Five full-frame Class A GPU pass fusions:
+      1. `film_log10_density.wgsl`: fuses `log10_inplace` + film `density_curve_interp` (+
+         `dir_matmul` straight into `scratch[0]` when DIR is active, or skips the dead `buf_b`
+         write-back when DIR is inactive).
+      2. `dir_subtract_density.wgsl`: fuses `add_scaled(-1)` / `dir_receiver_subtract` into
+         DIR's final `density_curves_0` interpolation into `buf_a`.
+      3. `grain_usm_combine_reduce.wgsl` (#4b): fuses `grain_usm_combine` into level-0
+         `grain_sum_reduce` for untiled renders.
+      4. `gamut_compress.wgsl`: fuses `glare_apply` before gamut compression whenever both glare
+         and gamut compression are active.
+      5. `display_rgba8.wgsl`: fuses `post_scan`'s `delta` + sRGB OETF directly into display
+         packing for `ChainOutput::Rgba8`.
+    - Provably finite-loop compute shaders added to `relaxed_loop_bounding`; Android intermediate
+      watchdog flushes (`flush_android`) gated to `n_pixels >= 6_000_000` (keeping 12 MP Adreno
+      KGSL watchdog safety without fragmenting 3.15 MP clip command buffers).
   - Host WGSL/naga validation test (`wgsl_validation_tests`) checking every shader against
     mobile `WORKGROUP_SIZE` overrides (`128`/`256`), 16 KiB shared-memory limit, and SPIR-V
     emission, plus opt-in `SPEKTRAFILM_ALLOW_CPU_GPU=1` for CI/host Vulkan testing on Lavapipe.
-  - `SPEKTRAFILM_POOL_MIB` overrides the image pool's budget (64 MiB on Android), for timing
-    runs.
+  - Android `ImagePool` defaults to 192 MiB while active (fitting a 2048×1536 clip frame's full
+    working set, overridable via `SPEKTRAFILM_POOL_MIB`), and `release_film_cache` calls
+    `release_image_pool` to drop it to 0 MiB when idle.
 - **CPU backend BLAS safety** (`spektrafilm-gpu/src/cpu_backend.rs`): serialises concurrent
   `cblas::dgemm` calls via a `Mutex` on macOS/Linux so concurrent threads (e.g. parallel tests)
   cannot corrupt OpenBLAS/Accelerate internal scratch buffers.
