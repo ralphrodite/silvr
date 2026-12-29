@@ -491,10 +491,15 @@ private fun ViewerContent(
         )
     }
 
+    val baseGlassConfig = app.silvr.glass.LocalGlassConfig.current
+    val viewerGlassConfig = remember(baseGlassConfig, entry.isClip) {
+        if (entry.isClip) app.silvr.glass.liveSurfaceGlassConfig(baseGlassConfig) else baseGlassConfig
+    }
     Box(Modifier.fillMaxSize().background(SilvrColors.photoMatte)) {
         app.silvr.glass.GlassScope(
             modifier = Modifier.fillMaxSize(),
             appearance = if (entry.isClip) SilvrGlass.LiveAppearance else SilvrGlass.StillAppearance,
+            config = viewerGlassConfig,
         ) {
             HorizontalPager(
                 pager,
