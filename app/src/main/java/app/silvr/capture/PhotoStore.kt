@@ -57,16 +57,30 @@ class PhotoStore(private val context: Context) {
      * SILVR_<shot>.jpg, into the [reserved] entry when there is one. With [replace], that gallery
      * item is overwritten instead: developing a shot again replaces its photo rather than adding
      * another (a reserved entry is then removed).
+     *
+     * When [exifAlreadyWritten] is true, `negs` already emitted `ImageDescription`, `Software`,
+     * and `Orientation = 1` in its single JPEG encode pass, so the expensive full-file
+     * `ExifInterface.saveAttributes()` rewrite is skipped.
      */
-    fun saveDeveloped(file: File, shot: Shot, takenAt: Long, description: String, replace: Uri? = null, reserved: Uri? = null): Uri? {
+    fun saveDeveloped(
+        file: File,
+        shot: Shot,
+        takenAt: Long,
+        description: String,
+        replace: Uri? = null,
+        reserved: Uri? = null,
+        exifAlreadyWritten: Boolean = false,
+    ): Uri? {
         val t0 = System.nanoTime()
-        // EXIF text is ASCII.
-        runCatching {
-            ExifInterface(file).apply {
-                setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, description.replace('·', '-'))
-                setAttribute(ExifInterface.TAG_SOFTWARE, "Silvr (negs film engine)")
-                setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                saveAttributes()
+        if (!exifAlreadyWritten) {
+            // Fallback for non-negs JPEGs (e.g. direct camera JPEG saves): EXIF text is ASCII.
+            runCatching {
+                ExifInterface(file).apply {
+                    setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, asciiExifDescription(description))
+                    setAttribute(ExifInterface.TAG_SOFTWARE, EXIF_SOFTWARE)
+                    setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                    saveAttributes()
+                }
             }
         }
         val t1 = System.nanoTime()
@@ -290,6 +304,10 @@ class PhotoStore(private val context: Context) {
 
     companion object {
         const val FOLDER = "Silvr"
+        const val EXIF_SOFTWARE = "Silvr (negs film engine)"
+
+        /** EXIF ASCII sanitization for `ImageDescription` (replaces middle-dot separator with hyphen). */
+        fun asciiExifDescription(description: String): String = description.replace('·', '-')
 
         /** [photos] and [clips] (each newest first) merged newest first, at most [limit]. */
         internal fun newestFirst(photos: List<Photo>, clips: List<Photo>, limit: Int): List<Photo> =

@@ -86,3 +86,10 @@ vec3 gaussian3(uvec3 seed) {
     vec3 b = hash3(seed ^ uvec3(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u));
     return sqrt(-2.0 * log(max(a, vec3(1e-7)))) * cos(6.2831853 * b);
 }
+
+// Single standard normal matching gaussian3(seed).g (1x log/sqrt/cos for monochrome grain).
+float gaussianG(uvec3 seed) {
+    float a = float(pcg3d(seed).y) * (1.0 / 4294967295.0);
+    float b = float(pcg3d(seed ^ uvec3(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u)).y) * (1.0 / 4294967295.0);
+    return sqrt(-2.0 * log(max(a, 1e-7))) * cos(6.2831853 * b);
+}

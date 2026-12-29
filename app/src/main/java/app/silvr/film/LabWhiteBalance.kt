@@ -96,21 +96,27 @@ object LabWhiteBalance {
     /**
      * negs' cast on linear sRGB, row-major (`cast_matrix` in white_balance.rs): CAT02 from the
      * film's white to the light's, in the ACES-adapted XYZ its Custom adjustment works in.
+     * Memoized by exact `(film, light)` IEEE-754 bits for zero-cost repeat hits.
      */
     fun castMatrix(cast: Cast): FloatArray {
+        val key = (cast.film.toRawBits().toLong() shl 32) or (cast.light.toRawBits().toLong() and 0xFFFF_FFFFL)
+        castMatrixCache[key]?.let { return it }
         val m = castMatrix(cast.film.toDouble(), cast.light.toDouble())
-        return FloatArray(9) { m[it].toFloat() }
+        val out = FloatArray(9) { m[it].toFloat() }
+        if (castMatrixCache.size >= MAX_CAST_CACHE) castMatrixCache.clear()
+        castMatrixCache[key] = out
+        return out
     }
 
     internal fun castMatrix(film: Double, light: Double): DoubleArray =
-        mm(inverse(TO_D60_XYZ)!!, mm(adaptation(whitepoint(film), whitepoint(light)), TO_D60_XYZ))
+        mm(TO_D60_XYZ_INVERSE, mm(adaptation(whitepoint(film), whitepoint(light)), TO_D60_XYZ))
 
     /** negs' Custom adjustment for [temperature] and [tint], on linear sRGB (`adjustment_matrix`). */
     internal fun adjustmentMatrix(temperature: Double, tint: Double): DoubleArray {
         val temperatureAdjust = adaptation(whitepoint(temperature), whitepoint(6504.0))
         val tintScale = doubleArrayOf(1.0, 0.0, 0.0, 0.0, tint, 0.0, 0.0, 0.0, 1.0)
         val tintXyz = mm(ACES_TO_XYZ, mm(tintScale, XYZ_TO_ACES))
-        return mm(inverse(TO_D60_XYZ)!!, mm(tintXyz, mm(temperatureAdjust, TO_D60_XYZ)))
+        return mm(TO_D60_XYZ_INVERSE, mm(tintXyz, mm(temperatureAdjust, TO_D60_XYZ)))
     }
 
     /** XYZ (Y = 1) of a temperature: the CIE daylight locus from 4000 K, Kang 2002 below (negs' `whitepoint`). */
@@ -212,5 +218,80 @@ object LabWhiteBalance {
         val d65 = doubleArrayOf(0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290)
         val d60 = doubleArrayOf(0.32168 / 0.33767, 1.0, (1.0 - 0.32168 - 0.33767) / 0.33767)
         mm(adaptation(d65, d60), SRGB_TO_XYZ)
+    }
+    private val TO_D60_XYZ_INVERSE = inverse(TO_D60_XYZ)!!
+
+    private const val MAX_CAST_CACHE = 128
+    private val castMatrixCache = java.util.concurrent.ConcurrentHashMap<Long, FloatArray>()
+}
+
+/**
+ * Zero-allocation 60 fps memoizer for Camera2 viewfinder colour correction (`CameraColor.correction`
+ * composed with optional `LabWhiteBalance` cast). Confined to the camera callback thread.
+ *
+ * Callers populate [ccmScratch] (9 floats) and [neutralScratch] (3 floats when [hasNeutral] is
+ * true) in place and invoke [update]. Returns `null` with zero allocations when neither CCM nor
+ * neutral moved beyond [neutralEpsilon]; returns a fresh immutable `FloatArray(9)` ready to
+ * publish to the GL thread whenever a recomputation is needed.
+ */
+internal class ViewfinderColorMemo(private val neutralEpsilon: Float = 0.004f) {
+    val ccmScratch = FloatArray(9)
+    val neutralScratch = FloatArray(3)
+
+    private val lastCcm = FloatArray(9)
+    private var hasLastCcm = false
+    private val lastNeutral = FloatArray(3)
+    private var hasLastNeutral = false
+    private var lastCast: FloatArray? = null
+
+    val isFirst: Boolean get() = !hasLastCcm
+
+    fun reset() {
+        hasLastCcm = false
+        hasLastNeutral = false
+        lastCast = null
+    }
+
+    /** Seeds the cached CCM after a manual WB lock so subsequent AWB frames compare cleanly. */
+    fun setManualCcm(ccm: FloatArray) {
+        ccm.copyInto(lastCcm, endIndex = 9)
+        hasLastCcm = true
+        hasLastNeutral = false
+        lastCast = null
+    }
+
+    /**
+     * Evaluates [ccmScratch] and optional [neutralScratch] (when [hasNeutral]) against the cached
+     * state. Computes [computeCast] only when the camera's neutral point moved beyond
+     * [neutralEpsilon] (or transitioned between present/absent), and returns `null` when the
+     * resulting viewfinder correction is unchanged.
+     */
+    inline fun update(
+        rgbFromCamera: FloatArray,
+        hasNeutral: Boolean,
+        computeCast: (FloatArray?) -> FloatArray?,
+    ): FloatArray? {
+        val ccmSame = hasLastCcm && (0 until 9).all { lastCcm[it] == ccmScratch[it] }
+        val greyMoved = when {
+            !hasNeutral -> hasLastNeutral
+            !hasLastNeutral -> true
+            else -> (0 until 3).any { kotlin.math.abs(neutralScratch[it] - lastNeutral[it]) > neutralEpsilon }
+        }
+        if (ccmSame && !greyMoved) return null
+
+        ccmScratch.copyInto(lastCcm, endIndex = 9)
+        hasLastCcm = true
+        if (greyMoved) {
+            if (hasNeutral) {
+                neutralScratch.copyInto(lastNeutral, endIndex = 3)
+                hasLastNeutral = true
+                lastCast = computeCast(lastNeutral)
+            } else {
+                hasLastNeutral = false
+                lastCast = null
+            }
+        }
+        val base = CameraColor.correction(rgbFromCamera, lastCcm)
+        return lastCast?.let { CameraColor.multiply(it, base) } ?: base
     }
 }

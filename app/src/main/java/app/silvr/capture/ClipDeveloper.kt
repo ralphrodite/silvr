@@ -400,9 +400,10 @@ internal class ClipDeveloper(
         val t0 = System.nanoTime()
         val h = reader.header
         val meta = reader.meta(frame)
-        dng.writeBytes(ClipDng.write(h, meta, reader.mosaic(frame)))
+        val written = ClipDng.writeWithFacts(h, meta, reader.mosaic(frame))
+        dng.writeBytes(written.bytes)
         val gain = meta?.let { CameraController.postRawGainEv(it.iso, h.isoCeiling, it.boost) } ?: 0f
-        val params = ClipFrames.params(spec.recipe, catalog, readDngFacts(dng), gain, spec.gateMm, seed = k + 1)
+        val params = ClipFrames.params(spec.recipe, catalog, written.facts, gain, spec.gateMm, seed = k + 1)
         return Prepared(k, frame, ptsNs, dng, sourceGeneration, params, gain, (System.nanoTime() - t0) / 1e6)
     }
 
@@ -662,6 +663,7 @@ internal class ClipDeveloper(
         private val texture: Int
         private var textureW = 0
         private var textureH = 0
+        private var lastUv: FloatArray? = null
         private var released = false
 
         init {
@@ -674,6 +676,8 @@ internal class ClipDeveloper(
                 blit = ShaderSource(context).program("blit.frag")
                 quad = FullscreenQuad()
                 texture = newTexture2D()
+                blit.use()
+                blit.setInt("uTex", 0)
             } catch (e: Throwable) {
                 madeSurface?.let { runCatching { egl.releaseSurface(it) } }
                 runCatching { egl.release() }
@@ -683,6 +687,7 @@ internal class ClipDeveloper(
 
         /** Draws the RGBA8 frame in [pixels] (rows top-down) through [uv] into the encoder, stamped [ptsNs]. */
         fun draw(pixels: ByteBuffer, width: Int, height: Int, uv: FloatArray, ptsNs: Long) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
             pixels.rewind()
@@ -695,9 +700,10 @@ internal class ClipDeveloper(
             }
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glViewport(0, 0, encoder.width, encoder.height)
-            blit.use()
-            blit.texture("uTex", 0, texture)
-            blit.setMat4("uUvMatrix", uv)
+            if (lastUv !== uv) {
+                blit.setMat4("uUvMatrix", uv)
+                lastUv = uv
+            }
             quad.draw()
             EGLExt.eglPresentationTimeANDROID(egl.display, surface, ptsNs)
             check(egl.swap(surface)) { "eglSwapBuffers into the encoder failed" }

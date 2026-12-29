@@ -164,7 +164,7 @@ fun newLutTexture(volume: ByteBuffer, size: Int): Int {
     GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
     GLES30.glTexImage3D(
         GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8, size, size, size, 0,
-        GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, volume,
+        GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, volume.duplicate().apply { rewind() },
     )
     GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
     for (p in intArrayOf(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_TEXTURE_MAG_FILTER)) {
@@ -174,6 +174,17 @@ fun newLutTexture(volume: ByteBuffer, size: Int): Int {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, p, GLES30.GL_CLAMP_TO_EDGE)
     }
     return tex[0]
+}
+
+/** Replaces an existing [size]³ RGB8 3D LUT texture in place via `glTexSubImage3D`. */
+fun updateLutTexture(texture: Int, volume: ByteBuffer, size: Int) {
+    GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texture)
+    GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+    GLES30.glTexSubImage3D(
+        GLES30.GL_TEXTURE_3D, 0, 0, 0, 0, size, size, size,
+        GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, volume.duplicate().apply { rewind() },
+    )
+    GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
 }
 
 fun deleteTexture(texture: Int) {

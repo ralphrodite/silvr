@@ -102,7 +102,37 @@ class Shot(val dir: File) {
         return freed
     }
 
-    fun read(): ShotInfo? = runCatching { ShotInfo.fromJson(JSONObject(info.readText())) }.getOrNull()
+    fun read(): ShotInfo? {
+        val f = info
+        val key = dir.absolutePath
+        val fastMtime = f.lastModified()
+        val fastLen = f.length()
+        if (fastLen <= 0L) {
+            INFO_CACHE.remove(key)
+            return null
+        }
+        INFO_CACHE[key]?.let { cached ->
+            if (cached.mtime == fastMtime && cached.len == fastLen) return cached.info
+        }
+        return synchronized(lock) {
+            val mtime = f.lastModified()
+            val len = f.length()
+            if (len <= 0L) {
+                INFO_CACHE.remove(key)
+                return@synchronized null
+            }
+            INFO_CACHE[key]?.let { cached ->
+                if (cached.mtime == mtime && cached.len == len) return@synchronized cached.info
+            }
+            val parsed = runCatching { ShotInfo.fromJson(JSONObject(f.readText())) }.getOrNull()
+            if (parsed != null) {
+                putCached(key, mtime, len, parsed)
+            } else {
+                INFO_CACHE.remove(key)
+            }
+            parsed
+        }
+    }
 
     /** Writes [value] whole; use [update] to change some fields of the info as it is now. */
     fun write(value: ShotInfo) = synchronized(lock) { writeLocked(value) }
@@ -117,20 +147,53 @@ class Shot(val dir: File) {
         change(current).also(::writeLocked)
     }
 
+    /** Deletes the shot folder under its lock so a concurrent [read] cannot repopulate [INFO_CACHE]. */
+    internal fun deleteDir(): Boolean = synchronized(lock) {
+        INFO_CACHE.remove(dir.absolutePath)
+        val ok = dir.deleteRecursively()
+        INFO_CACHE.remove(dir.absolutePath)
+        ok
+    }
+
     private val lock: Any get() = LOCKS.getOrPut(dir.absolutePath) { Any() }
 
     private fun writeLocked(value: ShotInfo) {
+        val key = dir.absolutePath
         val temp = File(dir, "shot.json.tmp")
         temp.writeText(value.toJson().toString(1))
+        // Invalidate before rename so no concurrent lock-free read hits stale data on equal (mtime, len).
+        INFO_CACHE.remove(key)
         if (!temp.renameTo(info)) {
             info.delete()
             temp.renameTo(info)
         }
+        // Write-through: keeps cache fresh even when two writes share the same filesystem mtime tick.
+        putCached(key, info.lastModified(), info.length(), value)
     }
 
-    private companion object {
+    internal companion object {
         /** One lock per shot folder, shared by every [Shot] object made for it. */
         val LOCKS = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private class CachedInfo(val mtime: Long, val len: Long, val info: ShotInfo)
+
+        private const val MAX_INFO_CACHE = 512
+        private val INFO_CACHE = java.util.concurrent.ConcurrentHashMap<String, CachedInfo>()
+
+        private fun putCached(key: String, mtime: Long, len: Long, info: ShotInfo) {
+            if (INFO_CACHE.size >= MAX_INFO_CACHE && !INFO_CACHE.containsKey(key)) {
+                INFO_CACHE.clear()
+            }
+            INFO_CACHE[key] = CachedInfo(mtime, len, info)
+        }
+
+        internal fun invalidateCache(dir: File) {
+            INFO_CACHE.remove(dir.absolutePath)
+        }
+
+        internal fun clearCacheForTest() {
+            INFO_CACHE.clear()
+        }
     }
 }
 
@@ -513,7 +576,7 @@ class Roll(private val root: File) {
     }
 
     /** Deletes the shot from app storage (its RAW, settings and camera JPEG). */
-    fun delete(shot: Shot): Boolean = shot.dir.deleteRecursively()
+    fun delete(shot: Shot): Boolean = shot.deleteDir()
 
     /**
      * What the roll takes in app storage, and how much its old RAWs could free. [shots] counts the
