@@ -527,17 +527,30 @@ fun CameraScreen(
     var rebinding by remember { mutableStateOf(false) }
     var bindAttempt by remember { mutableIntStateOf(0) }
     var bindTimedOut by remember { mutableStateOf(false) }
+    var lastBoundFront by remember { mutableStateOf<Boolean?>(null) }
+    var lastBoundVideo by remember { mutableStateOf<Boolean?>(null) }
     val needRawJpeg = settings.raw && settings.keepOriginal && !settings.hdr
     val bindFront = if (isVideo) false else front
     val bindRaw = if (isVideo) true else settings.raw
     val bindPreferRawOnly = if (isVideo) true else !needRawJpeg
     LaunchedEffect(isVideo, bindFront, bindRaw, bindPreferRawOnly, loaded, bindAttempt) {
         if (!loaded) return@LaunchedEffect
+        val preserveZoom = lastBoundFront == bindFront && lastBoundVideo == isVideo && !bindFront && !isVideo
+        val targetZoom = if (preserveZoom) currentCam.zoom else 1f
+        lastBoundFront = bindFront
+        lastBoundVideo = isVideo
         rebinding = true
         bindTimedOut = false
         try {
             evRestored = false
-            s.camera.bind(owner, bindFront, bindRaw, preferRawOnly = bindPreferRawOnly, videoMode = isVideo)
+            s.camera.bind(
+                owner = owner,
+                front = bindFront,
+                raw = bindRaw,
+                preferRawOnly = bindPreferRawOnly,
+                videoMode = isVideo,
+                targetZoom = targetZoom,
+            )
             if (current.lockBalancesAcrossStocks && abs(current.exposureEv) > 0.01f) {
                 s.camera.setExposure(current.exposureEv)
             }
@@ -794,6 +807,17 @@ fun CameraScreen(
     fun animateZoom(target: Float) {
         zoomJob?.cancel()
         zoomStopTarget = target
+        if (s.camera.needsLensSwitch(target)) {
+            s.camera.setZoom(target, immediate = true)
+            zoomJob = scope.launch {
+                try {
+                    delay(220L)
+                } finally {
+                    if (zoomStopTarget == target) zoomStopTarget = null
+                }
+            }
+            return
+        }
         zoomJob = scope.launch {
             try {
                 zoomAnimation.snapTo(currentCam.zoom)
@@ -877,7 +901,8 @@ fun CameraScreen(
                     whiteBalance = if (lockedWb != null) WhiteBalance.Custom else WhiteBalance.Lab,
                     temperature = lockedWb?.toFloat() ?: 5500f,
                     format = current.filmFormat,
-                    zoom = currentCam.zoom,
+                    // Digital crop relative to the active physical sensor (1f at native 0.5× / 5×, 2f at 10× on 5× tele).
+                    zoom = currentCam.digitalZoom,
                 )
                 val sceneSnapshot = advisorTracker.latestSnapshot()?.let { (inputs, toneMeasured) ->
                     ShotScene.fromInputs(inputs, toneMeasured = toneMeasured)
@@ -890,6 +915,7 @@ fun CameraScreen(
                     front = currentCam.front,
                     tilt = s.deviceTilt.value ?: 0f,
                     scene = sceneSnapshot,
+                    opticalZoom = currentCam.opticalZoom,
                 )
                 val seen = grabViewfinder()
                 // The shot before may still be winding on: this one cuts it short.

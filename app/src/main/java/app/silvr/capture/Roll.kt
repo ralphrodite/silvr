@@ -442,6 +442,8 @@ data class ShotInfo(
     val scene: ShotScene? = null,
     /** A video clip's facts; null for a photo (and for every shot saved before video mode). */
     val clip: ClipMeta? = null,
+    /** Nominal optical magnification of the physical lens used (e.g. 0.5, 1, 3, 5); 1f for legacy shots. */
+    val opticalZoom: Float = 1f,
 ) {
     /** Photo or clip: a clip is any shot whose info carries [clip]. */
     val kind: MediaKind get() = if (clip != null) MediaKind.Clip else MediaKind.Photo
@@ -462,6 +464,7 @@ data class ShotInfo(
         .put("needsDevelop", needsDevelop)
         .put("scene", scene?.toJson() ?: JSONObject.NULL)
         .put("clip", clip?.toJson() ?: JSONObject.NULL)
+        .put("opticalZoom", opticalZoom.takeIf { it.isFinite() && it > 0f }?.toDouble() ?: 1.0)
 
     companion object {
         fun fromJson(o: JSONObject) = ShotInfo(
@@ -480,6 +483,7 @@ data class ShotInfo(
             needsDevelop = o.optBoolean("needsDevelop", false),
             scene = o.optJSONObject("scene")?.let(ShotScene::fromJson),
             clip = o.optJSONObject("clip")?.let(ClipMeta::fromJson),
+            opticalZoom = o.optDouble("opticalZoom", 1.0).toFloat().takeIf { it.isFinite() && it > 0f } ?: 1f,
         )
     }
 }

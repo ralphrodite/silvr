@@ -28,6 +28,8 @@ internal class CaptureSlot(
 ) {
     @Volatile var sensorTimestamp: Long = 0L
     @Volatile var shutterAtMs: Long = 0L
+    /** Physical sub-camera ID that produced this slot's RAW image, or null for single-camera captures. */
+    @Volatile var capturedPhysicalId: String? = null
 }
 
 /**
