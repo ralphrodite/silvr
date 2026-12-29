@@ -85,6 +85,15 @@ fun resolveGlassConfig(
     }
 }
 
+/**
+ * Returns a zero-backdrop [GlassConfig] for screens hosting a live 30–60 fps camera or video
+ * `TextureView`. Skips per-frame offscreen `GraphicsLayer` capture and AGSL blur/refraction
+ * passes over the continuously invalidating live surface while preserving smoked translucent
+ * styling, specular hairline rims, press squish physics, and accessibility flags.
+ */
+fun liveSurfaceGlassConfig(base: GlassConfig): GlassConfig =
+    base.copy(tier = GlassRenderTier.SmokedTinted, blurScale = 0f)
+
 /** Ambient glass configuration supplied by `SilvrTheme` / `MainActivity`. */
 val LocalGlassConfig = compositionLocalOf { resolveGlassConfig() }
 

@@ -1287,6 +1287,13 @@ fun CameraScreen(
 
     // Outer Box hosts the live GlassScope AND the fullscreen StyleSheet sibling so All Films
     // cleanly covers all lifted CameraScreen glass HUD chrome.
+    // The camera screen hosts a 30–60 fps live TextureView viewfinder; keep GlassScope on the
+    // zero-backdrop SmokedTinted tier so every camera frame renders straight to the compositor
+    // without full-screen GraphicsLayer copies or per-frame AGSL blur/refraction passes.
+    val baseGlassConfig = app.silvr.glass.LocalGlassConfig.current
+    val cameraGlassConfig = remember(baseGlassConfig) {
+        app.silvr.glass.liveSurfaceGlassConfig(baseGlassConfig)
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -1297,6 +1304,7 @@ fun CameraScreen(
                 .fillMaxSize()
                 .onGloballyPositioned { rootCoords = it },
             appearance = SilvrGlass.LiveAppearance,
+            config = cameraGlassConfig,
         ) {
             Box(Modifier.fillMaxSize()) {
         // Edge to edge: the viewfinder is the largest frame of the chosen ratio in the space above

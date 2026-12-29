@@ -446,4 +446,83 @@ class CameraLensesTest {
         assertEquals("5× tele", CameraLenses.formatOpticsSummary(front = false, opticalZoom = 5f, digitalZoom = 1f))
         assertEquals("10× tele", CameraLenses.formatOpticsSummary(front = false, opticalZoom = 5f, digitalZoom = 2f))
     }
+
+    @Test
+    fun multiResRawGuardRejectsDownscaledMultiResStreamsToPreserveFullPhysicalRawResolution() {
+        val downscaled97Mp = 3600L * 2700L // 9.72 MP (< 90% of 12.2–12.5 MP native physical RAW)
+        val fullMain125Mp = 4080L * 3072L
+        val fullAux122Mp = 4032L * 3024L
+
+        fun probesWithMultiResPixels(mrMap: Map<String, Long>) = listOf(
+            CameraProbeInfo(
+                id = "0",
+                directlyOpenable = true,
+                isLogical = true,
+                physicalIds = setOf("2", "3", "4"),
+                multiResRawPhysicalIds = mrMap.keys,
+                multiResRawPixelsByPhysicalId = mrMap,
+                focalLengthMm = 6.9f,
+                sensorWidthMm = 10.2f,
+                sensorHeightMm = 7.7f,
+                supportsRaw = true,
+                minZoom = 0.5f,
+                maxZoom = 30f,
+                maxRawPixels = fullMain125Mp,
+            ),
+            CameraProbeInfo(
+                id = "2",
+                directlyOpenable = false,
+                focalLengthMm = 2.0f,
+                sensorWidthMm = 5.6f,
+                sensorHeightMm = 4.2f,
+                supportsRaw = true,
+                maxZoom = 4f,
+                maxRawPixels = fullAux122Mp,
+            ),
+            CameraProbeInfo(
+                id = "3",
+                directlyOpenable = false,
+                focalLengthMm = 6.9f,
+                sensorWidthMm = 10.2f,
+                sensorHeightMm = 7.7f,
+                supportsRaw = true,
+                maxZoom = 8f,
+                maxRawPixels = fullMain125Mp,
+            ),
+            CameraProbeInfo(
+                id = "4",
+                directlyOpenable = false,
+                focalLengthMm = 18.0f,
+                sensorWidthMm = 5.4f,
+                sensorHeightMm = 4.05f,
+                supportsRaw = true,
+                maxZoom = 6f,
+                maxRawPixels = fullAux122Mp,
+            ),
+        )
+
+        // All 3 downscaled to 9.7 MP -> declines MultiResolutionImageReader so full-res physical RAW is bound.
+        val downscaledTopo = CameraLenses.discoverBackCameraTopology(
+            probesWithMultiResPixels(mapOf("2" to downscaled97Mp, "3" to downscaled97Mp, "4" to downscaled97Mp)),
+        )!!
+        assertFalse(downscaledTopo.supportsMultiResRaw)
+        assertTrue(downscaledTopo.lenses.none { it.coveredByMultiResRaw })
+        assertTrue(downscaledTopo.lenses.all { it.supportsRaw })
+
+        // Full-res multi-res RAW -> keeps seamless Tier 1 MultiResolutionImageReader active.
+        val fullResTopo = CameraLenses.discoverBackCameraTopology(
+            probesWithMultiResPixels(mapOf("2" to fullAux122Mp, "3" to fullMain125Mp, "4" to fullAux122Mp)),
+        )!!
+        assertTrue(fullResTopo.supportsMultiResRaw)
+        assertTrue(fullResTopo.lenses.all { it.coveredByMultiResRaw })
+
+        // Mixed: UW + main full-res, 5× tele downscaled -> keeps Tier 1 for UW/main, rebinds full-res physical RAW for 5×.
+        val mixedTopo = CameraLenses.discoverBackCameraTopology(
+            probesWithMultiResPixels(mapOf("2" to fullAux122Mp, "3" to fullMain125Mp, "4" to downscaled97Mp)),
+        )!!
+        assertTrue(mixedTopo.supportsMultiResRaw)
+        assertTrue(mixedTopo.lenses[0].coveredByMultiResRaw) // 0.5× UW
+        assertTrue(mixedTopo.lenses[1].coveredByMultiResRaw) // 1× main
+        assertFalse(mixedTopo.lenses[2].coveredByMultiResRaw) // 5× tele falls back to full-res physical bind
+    }
 }

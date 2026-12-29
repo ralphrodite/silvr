@@ -776,7 +776,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     surfPrepared = true
                     surf = candidateSurf
 
-                    val rawSlack = 6
+                    val rawSlack = 5
                     val candidateMr = Api31MultiRes.createRawReader(
                         chars = devChars,
                         maxImages = rawSlack,
@@ -821,6 +821,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
                         actualRaw = true
                         actualRawOnly = effectivePreferRawOnly
                         finalPreviewSize = pSize
+                        finalRawSize = chosenLens?.physicalId?.let { candidateMr.streamSizes[it] }
+                            ?: candidateMr.streamSizes.values.maxByOrNull { it.width.toLong() * it.height.toLong() }
                         finalHlg = hlg
                     } else {
                         Log.w(TAG, "MultiResolutionImageReader RAW refused on camera $camId; falling back to per-lens binding")
@@ -3284,10 +3286,19 @@ class CameraController(private val context: Context, private val renderer: Viewf
             val isLogical = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in caps
             val isMonochrome = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME in caps
             val physIds = if (isLogical) runCatching { chars.physicalCameraIds }.getOrDefault(emptySet()) else emptySet()
-            val multiResRawIds = if (isLogical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                Api31MultiRes.rawPhysicalCameraIds(chars)
+            val multiResRawSizes = if (isLogical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Api31MultiRes.rawPhysicalStreamSizes(chars)
             } else {
-                emptySet()
+                emptyMap()
+            }
+            val multiResRawIds = multiResRawSizes.keys
+            val multiResRawPixels = multiResRawSizes.mapValues { (_, sz) -> sz.width.toLong() * sz.height.toLong() }
+            if (multiResRawSizes.isNotEmpty()) {
+                Log.i(
+                    TAG,
+                    "logical $id multi-res RAW streams: [" +
+                        multiResRawSizes.entries.joinToString { (pid, sz) -> "$pid:${sz.width}x${sz.height}" } + "]",
+                )
             }
 
             val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -3320,6 +3331,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 isLogical = isLogical,
                 physicalIds = physIds,
                 multiResRawPhysicalIds = multiResRawIds,
+                multiResRawPixelsByPhysicalId = multiResRawPixels,
                 focalLengthMm = focal,
                 sensorWidthMm = physSize?.width ?: 0f,
                 sensorHeightMm = physSize?.height ?: 0f,
@@ -3759,18 +3771,30 @@ enum class ViewfinderCast { Off, Negative, FilmBalance }
 /** API-safe wrapper around Android 12+'s `MultiResolutionImageReader` so ART on API 29–30 never resolves API 31 symbols. */
 private interface MultiResRawHandle : AutoCloseable {
     val surface: Surface
+    val streamSizes: Map<String, Size>
     fun outputConfigurations(): Collection<OutputConfiguration>
 }
 
 @RequiresApi(Build.VERSION_CODES.S)
 private object Api31MultiRes {
-    fun rawPhysicalCameraIds(chars: CameraCharacteristics): Set<String> {
-        val map = chars.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP) ?: return emptySet()
-        if (ImageFormat.RAW_SENSOR !in map.outputFormats) return emptySet()
-        return map.getOutputInfo(ImageFormat.RAW_SENSOR)
-            .mapTo(LinkedHashSet()) { it.physicalCameraId }
-            .filterTo(LinkedHashSet()) { it.isNotEmpty() }
+    fun rawPhysicalStreamSizes(chars: CameraCharacteristics): Map<String, Size> {
+        val map = chars.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP) ?: return emptyMap()
+        if (ImageFormat.RAW_SENSOR !in map.outputFormats) return emptyMap()
+        val best = LinkedHashMap<String, Size>()
+        for (info in map.getOutputInfo(ImageFormat.RAW_SENSOR)) {
+            val pid = info.physicalCameraId
+            if (pid.isEmpty()) continue
+            val candidate = Size(info.width, info.height)
+            val prev = best[pid]
+            if (prev == null || candidate.width.toLong() * candidate.height.toLong() > prev.width.toLong() * prev.height.toLong()) {
+                best[pid] = candidate
+            }
+        }
+        return best
     }
+
+    fun rawPhysicalCameraIds(chars: CameraCharacteristics): Set<String> =
+        rawPhysicalStreamSizes(chars).keys
 
     fun createRawReader(
         chars: CameraCharacteristics,
@@ -3782,10 +3806,16 @@ private object Api31MultiRes {
         if (ImageFormat.RAW_SENSOR !in map.outputFormats) return null
         val infos = map.getOutputInfo(ImageFormat.RAW_SENSOR)
         if (infos.isEmpty()) return null
-        val distinctIds = infos.map { it.physicalCameraId }.filter { it.isNotEmpty() }.distinct()
-        if (distinctIds.size < 2) return null
+        // Pick the largest advertised multi-resolution RAW stream per physical camera.
+        val selected = infos
+            .filter { it.physicalCameraId.isNotEmpty() }
+            .groupBy { it.physicalCameraId }
+            .values
+            .map { group -> group.maxBy { it.width.toLong() * it.height.toLong() } }
+        if (selected.size < 2) return null
+        val sizes = selected.associate { it.physicalCameraId to Size(it.width, it.height) }
         val reader = runCatching {
-            MultiResolutionImageReader(infos, ImageFormat.RAW_SENSOR, maxImages)
+            MultiResolutionImageReader(selected, ImageFormat.RAW_SENSOR, maxImages)
         }.onFailure {
             Log.w("CameraController", "MultiResolutionImageReader(RAW_SENSOR) creation failed", it)
         }.getOrNull() ?: return null
@@ -3795,6 +3825,7 @@ private object Api31MultiRes {
         }, executor)
         return object : MultiResRawHandle {
             override val surface: Surface get() = reader.surface
+            override val streamSizes: Map<String, Size> = sizes
             override fun outputConfigurations(): Collection<OutputConfiguration> =
                 OutputConfiguration.createInstancesForMultiResolutionOutput(reader)
             override fun close() = reader.close()

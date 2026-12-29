@@ -51,6 +51,8 @@ internal data class CameraProbeInfo(
     val physicalIds: Set<String> = emptySet(),
     /** Physical camera IDs present in `SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP` for `RAW_SENSOR` (API 31+). */
     val multiResRawPhysicalIds: Set<String> = emptySet(),
+    /** Largest multi-resolution `RAW_SENSOR` pixel count (`width * height`) per physical ID, when reported. */
+    val multiResRawPixelsByPhysicalId: Map<String, Long> = emptyMap(),
     val focalLengthMm: Float = 0f,
     val sensorWidthMm: Float = 0f,
     val sensorHeightMm: Float = 0f,
@@ -94,6 +96,8 @@ internal object CameraLenses {
     private const val TYPICAL_MAIN_EQUIV_MM = 24f
     /** Two lenses within 15% of each other in optical ratio are treated as the same focal length. */
     private const val DEDUP_RATIO_THRESHOLD = 1.15f
+    /** Minimum multi-res to native RAW pixel ratio required to use `MultiResolutionImageReader` without losing resolution. */
+    private const val MULTI_RES_MIN_PIXEL_RATIO = 0.90
     /** Max discrete pills in the viewfinder zoom bar (fits 48dp touch targets & MaterialGlass batch budget). */
     const val MAX_ZOOM_STOPS = 5
 
@@ -156,7 +160,17 @@ internal object CameraLenses {
             .minByOrNull { it.minZoom }
         val primary = logical ?: openable.first()
 
-        val supportsMultiResRaw = logical != null && logical.multiResRawPhysicalIds.size >= 2
+        val fullResMultiResIds: Set<String> = if (logical != null) {
+            val candidateIds = logical.multiResRawPixelsByPhysicalId.keys.ifEmpty { logical.multiResRawPhysicalIds }
+            candidateIds.filterTo(LinkedHashSet()) { pid ->
+                val mrPx = logical.multiResRawPixelsByPhysicalId[pid] ?: 0L
+                val nativePx = byId[pid]?.maxRawPixels ?: 0L
+                mrPx <= 0L || nativePx <= 0L || mrPx >= (nativePx * MULTI_RES_MIN_PIXEL_RATIO).toLong()
+            }
+        } else {
+            emptySet()
+        }
+        val supportsMultiResRaw = fullResMultiResIds.size >= 2
 
         val candidates = mutableListOf<RawCandidate>()
         val seenProbeIds = HashSet<String>()
@@ -265,8 +279,7 @@ internal object CameraLenses {
             } else {
                 c.probe.maxZoom.coerceAtLeast(1f)
             }
-            val multiResIds = if (supportsMultiResRaw) logical.multiResRawPhysicalIds else emptySet()
-            val coveredByMultiRes = c.probe.id in multiResIds
+            val coveredByMultiRes = supportsMultiResRaw && c.probe.id in fullResMultiResIds
 
             CameraLens(
                 openCameraId = if (useLogicalMain) logical.id else c.openCameraId,

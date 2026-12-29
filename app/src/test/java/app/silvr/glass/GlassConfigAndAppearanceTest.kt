@@ -62,6 +62,23 @@ class GlassConfigAndAppearanceTest {
     }
 
     @Test
+    fun liveSurfaceGlassConfigDropsBackdropCaptureWhilePreservingAccessibility() {
+        val liquid = resolveGlassConfig(sdkInt = 36, thermalQuality = 1f, reducedMotion = true)
+        assertEquals(GlassRenderTier.LiquidShader, liquid.tier)
+        assertEquals(1f, liquid.blurScale, 0f)
+
+        val live = liveSurfaceGlassConfig(liquid)
+        assertEquals(GlassRenderTier.SmokedTinted, live.tier)
+        assertEquals(0f, live.blurScale, 0f)
+        assertTrue(live.reducedMotion)
+        assertFalse(live.reduceTransparency)
+
+        val reduced = liveSurfaceGlassConfig(resolveGlassConfig(sdkInt = 36, reduceTransparency = true))
+        assertEquals(GlassRenderTier.SmokedTinted, reduced.tier)
+        assertTrue(reduced.reduceTransparency)
+    }
+
+    @Test
     fun glassAppearanceSizedForMatchesAnchorsClampsAndInterpolates() {
         val base = GlassAppearance(blurRadius = 1.dp)
 
