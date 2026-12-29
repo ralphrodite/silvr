@@ -37,15 +37,16 @@ on the device.
 
 ## Operating Context
 
-- Portrait phone layout (`minSdk = 29`, `targetSdk = 36`, `arm64-v8a`, Camera2 `RAW_SENSOR`, Vulkan).
-- Primary reference test hardware during development: POCO X7 Pro (Android 16, MediaTek / Mali-G720
+- Portrait phone layout (`minSdk = 29`, `targetSdk = 36`, `arm64-v8a` with 16 KB page alignment & v3 signing, Camera2 `RAW_SENSOR`, Vulkan).
+- Primary reference test hardware during development: POCO X7 Pro (Android 16/17, MediaTek / Mali-G720
   Vulkan).
 - Core product flow:
   - Load a film stock (with scene-aware film advice).
-  - Shoot stills in HDR, Night, RAW, or JPEG with film formats (16 mm, Half, 35 mm, 120, 4×5),
-    shutter priority / handheld long-exposure stacking, flash, self-timer, interval shooting, white
-    balance presets, exposure compensation, zoom, front/back cameras, focus peaking, histogram/zebra
-    meter, grid, and level.
+  - Shoot stills in HDR, Night, RAW, or JPEG across physical rear lenses (ultra-wide, main, and
+    telephoto stops up to `5×`/`10×`) with film formats (16 mm, Half, 35 mm, 120, 4×5), shutter
+    priority / handheld long-exposure stacking, flash, self-timer, interval shooting, white balance
+    presets, exposure compensation, front/back cameras, focus peaking, histogram/zebra meter, grid,
+    and level.
   - Record RAW video clips at 24 fps or 30 fps (binned 2048×1536, 4:3 / 16:9 / 1.85:1 / 2.39:1
     cinema aspects) developed frame-by-frame through `negs` in a background foreground service.
   - Browse the roll (viewer, grid grouped by day, contact sheets, favourites), edit (film stock,
@@ -57,12 +58,14 @@ on the device.
 ## Capabilities and Constraints
 
 - **Capture (`Camera2`):** single RAW, JPEG, RAW HDR burst (0, 0, −2 EV in good light; 0, 0, 0,
-  −2 EV in dim light or Night mode), and handheld long-exposure stacks, merged directly in `negs`.
+  −2 EV in dim light or Night mode), and handheld long-exposure stacks across physical rear lenses
+  (`MultiResolutionImageReader` on API 31+ logical multi-cameras, standalone OEM IDs, or
+  `setPhysicalCameraId`), merged directly in `negs`.
 - **Background film engine:** `negs` runs as a separate arm64 binary (`libnegs.so`) over JSON lines.
   Pending develops are queued in the background with live progress visibility.
 - **Honest HDR fallback:** when scene ISO exceeds the RAW HDR ceiling, capture falls back to a
   single RAW frame and surfaces that state clearly in the camera UI.
-- **Film & paper catalog:** 90 film and paper profiles from `negs` 0.21 (`spektrafilm`, `Fotufilm`,
+- **Film & paper catalog:** 90 film and paper profiles from `negs` 0.22.1 (`spektrafilm`, `Fotufilm`,
   and datasheet builds, CC BY-SA 4.0; see `THIRD_PARTY_NOTICES.md`) plus film-border scans.
 - **RAW video:** every frame is developed by `negs` just like a still (no LUT-over-processed-video
   mode). Clips record binned 12-bit RAW + PCM audio, develop in the background via
@@ -74,11 +77,12 @@ on the device.
 
 ## Visual Direction
 
-- **Material 3 Expressive (`DESIGN.md`):** dynamic OKLab dark tonal scheme seeded smoothly from the
-  loaded film stock's accent, `onSurface` shutter ring and morphing disc, strictly achromatic
-  `#0E0E0E` matte behind photographs, Google Sans Flex typography (`ROND 100` display/headline
-  numerals, `tnum` tabular figures), Material Symbols Rounded icons, and flat tonal elevation with
-  zero hardware skeuomorphism or drop shadows.
+- **MaterialGlass + Material 3 Expressive (`DESIGN.md`):** optical refractive glass controls
+  (`app/silvr/glass/`) paired with Apple HIG clarity and a dynamic OKLab dark tonal scheme seeded
+  smoothly from the loaded film stock's accent, `onSurface` shutter ring and morphing disc, strictly
+  achromatic `#0E0E0E` matte behind photographs, Google Sans Flex typography (`ROND 100`
+  display/headline numerals, `tnum` tabular figures), Material Symbols Rounded icons, and zero
+  hardware skeuomorphism or drop shadows.
 - Package identifier: `app.silvr`.
 
 ## Product Principles
