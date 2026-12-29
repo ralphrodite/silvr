@@ -14,6 +14,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
+import android.hardware.camera2.MultiResolutionImageReader
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
@@ -31,6 +32,7 @@ import android.util.Log
 import android.util.Rational
 import android.util.Size
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
@@ -53,6 +55,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,7 +81,13 @@ import kotlin.math.roundToLong
 
 enum class FlashMode { Off, Auto, On }
 
-private typealias ActiveCapture = CaptureCoordinator<Image, TotalCaptureResult>
+private class CapturedImage(
+    val image: Image,
+    val sourceReader: ImageReader? = null,
+    val physicalCameraId: String? = null,
+)
+
+private typealias ActiveCapture = CaptureCoordinator<CapturedImage, TotalCaptureResult>
 
 data class CameraUi(
     val ready: Boolean = false,
@@ -88,6 +97,12 @@ data class CameraUi(
     val minZoom: Float = 1f,
     val maxZoom: Float = 1f,
     val zoom: Float = 1f,
+    /** Nominal optical zoom of the active physical lens relative to the 1× main lens (e.g. 0.5, 1, 3, 5). */
+    val opticalZoom: Float = 1f,
+    /** Sensor-local digital crop factor applied on top of the active physical lens (`zoom / opticalZoom`, `>= 1f`). */
+    val digitalZoom: Float = 1f,
+    /** Discrete zoom stops for the viewfinder pill, incorporating discovered physical lenses and telephoto stops. */
+    val zoomStops: List<Float> = emptyList(),
     /** Exposure compensation range in EV and the current value. */
     val evMin: Float = -2f,
     val evMax: Float = 2f,
@@ -185,6 +200,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
         val raw: Boolean,
         val preferRawOnly: Boolean,
         val videoMode: Boolean = false,
+        val targetZoom: Float = 1f,
+        val targetLens: CameraLens? = null,
     )
 
     private class ActiveVideoSession(
@@ -201,10 +218,42 @@ class CameraController(private val context: Context, private val renderer: Viewf
     private var observedLifecycle: Lifecycle? = null
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
-    private var cameraChars: CameraCharacteristics? = null
+    /** Active sensor's characteristics (the bound physical sub-camera when pinned, else the opened camera). */
+    @Volatile private var cameraChars: CameraCharacteristics? = null
+    /** Opened CameraDevice's own characteristics (logical camera when logical, else same as [cameraChars]). */
+    @Volatile private var deviceChars: CameraCharacteristics? = null
+    /** Cached physical sub-camera characteristics for the opened logical device (used by DngCreator and live switching). */
+    @Volatile private var physicalCharsMap: Map<String, CameraCharacteristics> = emptyMap()
     @Volatile private var previewSurface: Surface? = null
     @Volatile private var rawReader: ImageReader? = null
+    /** API 31+ multi-resolution RAW reader handle (typed as AutoCloseable so API 29–30 verifies cleanly). */
+    @Volatile private var multiResRawHandle: MultiResRawHandle? = null
     @Volatile private var jpegReader: ImageReader? = null
+
+    /** Discovered rear camera array topology (logical + physical sub-cameras + standalone lenses). */
+    @Volatile private var backTopology: BackCameraTopology? = null
+    /** Currently bound rear lens descriptor, or null on front camera / single legacy fallback. */
+    @Volatile private var boundLens: CameraLens? = null
+    /** True when the opened CameraDevice is a logical multi-camera. */
+    @Volatile private var boundDeviceIsLogical = false
+    /** Physical sub-camera ID pinned via `OutputConfiguration.setPhysicalCameraId` (Tier 3), else null. */
+    @Volatile private var boundPhysicalId: String? = null
+    /** True when preview itself is pinned to [boundPhysicalId] (Tier 3a), false when preview is logical (Tier 3b). */
+    @Volatile private var boundPhysicalPreview = false
+    /** Live active physical camera ID reported by `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` or [boundPhysicalId]. */
+    @Volatile private var activePhysicalId: String? = null
+    /** Nominal optical magnification of the active physical lens (`0.5`, `1`, `3`, `5`, ...). */
+    @Volatile private var activeOpticalZoom = 1f
+    /** Physical request keys supported by the opened logical device for `setPhysicalCameraKey`. */
+    @Volatile private var physicalRequestKeys: Set<CaptureRequest.Key<*>> = emptySet()
+    /** Zoom ratio range of the pinned physical sub-camera, if advertised. */
+    @Volatile private var physicalZoomRange: Pair<Float, Float>? = null
+    /** Logical camera IDs whose HAL rejected `MultiResolutionImageReader(RAW_SENSOR)` at session creation. */
+    private val multiResRawFailedDevices = HashSet<String>()
+    /** Lens keys whose HAL rejected physical `RAW_SENSOR` sessions so future switches degrade cleanly. */
+    private val physicalRawFailedKeys = HashSet<String>()
+    /** Debounced lens-rebind job for continuous pinch crossings in per-lens mode. */
+    private var lensSwitchJob: kotlinx.coroutines.Job? = null
 
     /** The adb video test while one runs ([startVideoTest]): binds take the video session instead. */
     @Volatile private var videoTest: VideoTest.Run? = null
@@ -259,44 +308,52 @@ class CameraController(private val context: Context, private val renderer: Viewf
     /** True when bound for video mode (back camera only, 1× zoom locked, 12-slot RAW reader). */
     @Volatile private var videoModeActive = false
 
-    private var front = false
-    private var rawActive = false
-    private var rawOnly = false
-    private var hasFlashUnit = false
-    private var sensorOrientation = 90
-    private var activeArray: Rect? = null
-    private var lensShadingMapSupported = false
+    @Volatile private var front = false
+    @Volatile private var rawActive = false
+    @Volatile private var rawOnly = false
+    @Volatile private var hasFlashUnit = false
+    @Volatile private var sensorOrientation = 90
+    /** Active sensor's active array (used for physical crop calculations). */
+    @Volatile private var activeArray: Rect? = null
+    /** Opened CameraDevice's active array (used for 3A metering regions and logical crop fallback). */
+    @Volatile private var deviceActiveArray: Rect? = null
+    @Volatile private var lensShadingMapSupported = false
     private var faceDetectSimple = false
     private var maxAfRegions = 0
     private var maxAeRegions = 0
     private var evRange = android.util.Range(0, 0)
     private var evIndex = 0
-    private var minZoom = 1f
-    private var maxZoom = 1f
-    private var currentZoom = 1f
+    /** Overall rear/front display zoom bounds exposed to the UI. */
+    @Volatile private var minZoom = 1f
+    @Volatile private var maxZoom = 1f
+    /** Opened CameraDevice's native zoom bounds (logical zoom space for logical devices, sensor space for standalone). */
+    @Volatile private var deviceMinZoom = 1f
+    @Volatile private var deviceMaxZoom = 1f
+    /** Current display zoom shown in the UI (e.g. `0.5`, `1`, `2`, `5`, `10`). */
+    @Volatile private var currentZoom = 1f
     private var afRegions: Array<MeteringRectangle>? = null
     private var aeRegions: Array<MeteringRectangle>? = null
     private var tapFocusModeActive = false
     private val focusResetRunnable = Runnable { resetTapFocus() }
 
     @Volatile private var targetRotation: Int = Surface.ROTATION_0
-    private var wbKelvin: Int? = null
-    private var calibration: Calibration? = null
-    private var minIso = MIN_ISO
-    private var maxHdrIso = MAX_HDR_ISO
+    @Volatile private var wbKelvin: Int? = null
+    @Volatile private var calibration: Calibration? = null
+    @Volatile private var minIso = MIN_ISO
+    @Volatile private var maxHdrIso = MAX_HDR_ISO
     /** The bound camera's advertised top ISO (SENSOR_INFO_SENSITIVITY_RANGE); 0 when it doesn't say. */
     @Volatile private var advertisedMaxIso = 0
     /** SENSOR_INFO_EXPOSURE_TIME_RANGE in ns, (0, 0) when the camera doesn't say. */
-    private var minExposureNs = 0L
-    private var maxExposureNs = 0L
+    @Volatile private var minExposureNs = 0L
+    @Volatile private var maxExposureNs = 0L
     /** SENSOR_INFO_MAX_FRAME_DURATION in ns; 0 when the camera doesn't say. */
-    private var maxFrameDurationNs = 0L
+    @Volatile private var maxFrameDurationNs = 0L
     /** The bound RAW stream's minimum frame duration in ns ([CameraUi.shortestRawFrameNs]). */
     @Volatile private var shortestRawFrameNs = 0L
     private var precaptureSkipAfter = PrecaptureSequence.SKIPPED_PRECAPTURE_RESULTS
     /** Frames handed to [ioPool] and still being written: each holds its reader's Image until done. */
     private val pendingWrites: MutableSet<CompletableDeferred<Unit>> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-    private var ois = false
+    @Volatile private var ois = false
     private var oisLogged = false
     @Volatile private var manualSensorSupported = false
     @Volatile private var zoomRatioSupported = false
@@ -448,7 +505,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
      * too (decision 2a).
      */
     fun longExposurePlan(): LongExposurePlan? {
-        if (!rawActive || rawReader == null) return null
+        if (!rawActive || rawCaptureSurface() == null) return null
         val timeNs = activeShutterNs() ?: return null
         return LongExposure.plan(timeNs, shortestRawFrameNs).takeIf { it.stacked }
     }
@@ -511,7 +568,16 @@ class CameraController(private val context: Context, private val renderer: Viewf
      */
     private suspend fun rebindIfClosed(owner: LifecycleOwner) {
         val cfg = bindMutex.withLock { desiredBind?.takeIf { it.owner === owner && cameraDevice == null } } ?: return
-        bind(cfg.owner, cfg.front, cfg.raw, cfg.preferRawOnly, keepEv = _ui.value.ev, videoMode = cfg.videoMode)
+        bind(
+            owner = cfg.owner,
+            front = cfg.front,
+            raw = cfg.raw,
+            preferRawOnly = cfg.preferRawOnly,
+            keepEv = _ui.value.ev,
+            videoMode = cfg.videoMode,
+            targetZoom = cfg.targetZoom,
+            requestedLens = cfg.targetLens,
+        )
     }
 
     /**
@@ -526,14 +592,27 @@ class CameraController(private val context: Context, private val renderer: Viewf
             desiredBind = restore
             rebind || (cameraDevice != null && restore.owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         }
-        if (bindNow) bind(restore.owner, restore.front, restore.raw, restore.preferRawOnly, keepEv = _ui.value.ev, videoMode = restore.videoMode)
+        if (bindNow) {
+            bind(
+                owner = restore.owner,
+                front = restore.front,
+                raw = restore.raw,
+                preferRawOnly = restore.preferRawOnly,
+                keepEv = _ui.value.ev,
+                videoMode = restore.videoMode,
+                targetZoom = restore.targetZoom,
+                requestedLens = restore.targetLens,
+            )
+        }
     }
 
     /**
      * Binds the Camera2 device directly. With [raw] + [preferRawOnly], configures `PREVIEW` +
-     * `RAW_SENSOR` so [captureHdr] can submit all manual exposures in a single `captureBurst()`.
-     * With [videoMode], enforces back camera, `1×` zoom lock, RAW-only stream, and 12-frame
-     * `ImageReader` slack so [startVideoRecording] begins without rebinding.
+     * `RAW_SENSOR` (or `MultiResolutionImageReader` on API 31+ logical multi-cameras, or
+     * `OutputConfiguration.setPhysicalCameraId` / standalone lens IDs for ultra-wide & telephoto)
+     * so single shots and [captureHdr] bursts capture true physical RAW from every lens.
+     * With [videoMode], enforces back camera, `1×` zoom lock, single-resolution RAW-only stream,
+     * and 12-frame `ImageReader` slack so [startVideoRecording] begins without rebinding.
      */
     suspend fun bind(
         owner: LifecycleOwner,
@@ -542,12 +621,44 @@ class CameraController(private val context: Context, private val renderer: Viewf
         preferRawOnly: Boolean = true,
         keepEv: Float = 0f,
         videoMode: Boolean = false,
+        targetZoom: Float = 1f,
+        requestedLens: CameraLens? = null,
     ) {
+        lensSwitchJob?.cancel()
+        lensSwitchJob = null
         bindMutex.withLock {
             val effectiveFront = if (videoMode) false else front
             val effectiveRaw = if (videoMode) true else raw
             val effectivePreferRawOnly = if (videoMode) true else preferRawOnly
-            val cfg = BindConfig(owner, effectiveFront, effectiveRaw, effectivePreferRawOnly, videoMode)
+            val video = videoTest
+            val lockSingleMain = effectiveFront || videoMode || video != null || rawTest != null
+
+            val topo = if (!effectiveFront) {
+                backTopology ?: probeBackCameraTopology()?.also { backTopology = it }
+            } else {
+                null
+            }
+            val initialDisplayZoom = when {
+                lockSingleMain -> 1f
+                topo != null -> targetZoom.coerceIn(topo.minZoom, topo.maxZoom)
+                else -> targetZoom.coerceAtLeast(0.1f)
+            }
+            val chosenLens: CameraLens? = when {
+                effectiveFront -> null
+                lockSingleMain -> topo?.lenses?.firstOrNull { it.isMain } ?: topo?.lenses?.firstOrNull()
+                requestedLens != null -> requestedLens
+                topo != null -> CameraLenses.selectLensForZoom(topo.lenses, initialDisplayZoom)
+                else -> null
+            }
+            val cfg = BindConfig(
+                owner = owner,
+                front = effectiveFront,
+                raw = effectiveRaw,
+                preferRawOnly = effectivePreferRawOnly,
+                videoMode = videoMode,
+                targetZoom = initialDisplayZoom,
+                targetLens = chosenLens,
+            )
             desiredBind = cfg
             attachLifecycleObserver(owner)
             releaseHardwareLocked(clearDesiredBind = false)
@@ -557,46 +668,60 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 return
             }
 
-            val camId = selectCameraId(effectiveFront)
+            // Decide binding tier for back stills:
+            //   Tier 1: Logical camera + API 31+ MultiResolutionImageReader(RAW_SENSOR) (seamless zoom)
+            //   Logical JPEG: Logical camera in JPEG mode when zoom lies inside its optical+digital range
+            //   Tier 2: Standalone directly-openable rear lens ID (openCameraId, physicalId == null)
+            //   Tier 3: Logical camera + OutputConfiguration.setPhysicalCameraId(physicalId)
+            val tryMultiResRaw = !lockSingleMain &&
+                effectiveRaw &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                topo != null &&
+                topo.supportsMultiResRaw &&
+                topo.logicalCameraId != null &&
+                topo.logicalCameraId !in multiResRawFailedDevices &&
+                (chosenLens == null || chosenLens.coveredByMultiResRaw)
+
+            val useLogicalJpeg = !lockSingleMain &&
+                !effectiveRaw &&
+                topo != null &&
+                topo.logicalCameraId != null &&
+                initialDisplayZoom in (topo.logicalMinZoom - 0.02f)..(topo.logicalMaxZoom + 0.02f)
+
+            var camId: String? = when {
+                effectiveFront -> selectCameraId(front = true)
+                lockSingleMain -> topo?.primaryCameraId ?: selectCameraId(front = false)
+                tryMultiResRaw -> topo.logicalCameraId
+                useLogicalJpeg -> topo.logicalCameraId
+                chosenLens != null -> chosenLens.openCameraId
+                else -> topo?.primaryCameraId ?: selectCameraId(front = false)
+            }
             if (camId == null) {
                 Log.w(TAG, "No ${if (effectiveFront) "front" else "back"} camera found")
                 _ui.value = _ui.value.copy(ready = false)
                 return
             }
-            val chars = runCatching { manager.getCameraCharacteristics(camId) }
+
+            var effectivePhysicalId: String? = when {
+                effectiveFront || lockSingleMain || tryMultiResRaw || useLogicalJpeg -> null
+                else -> chosenLens?.physicalId
+            }
+
+            var devChars = runCatching { manager.getCameraCharacteristics(camId) }
                 .onFailure { Log.w(TAG, "Failed to read characteristics for camera $camId", it) }
                 .getOrNull()
-            if (chars == null) {
+            if (devChars == null) {
                 _ui.value = _ui.value.copy(ready = false)
                 return
             }
-            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            if (streamMap == null) {
+            var physMap = loadPhysicalCharsMap(devChars)
+            val deviceStreamMap = devChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (deviceStreamMap == null) {
                 Log.w(TAG, "Camera $camId has no stream configuration map")
                 _ui.value = _ui.value.copy(ready = false)
                 return
             }
 
-            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
-            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
-            val manualSensor = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
-                (aeModes == null || CameraMetadata.CONTROL_AE_MODE_OFF in aeModes)
-            val rawSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps
-            val rawSizes = if (rawSupported) streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
-            val canRaw = rawSupported && rawSizes.isNotEmpty()
-            // The adb video test's session has one stream, the viewfinder's, at the video size.
-            val video = videoTest
-            val useRaw = effectiveRaw && canRaw && video == null
-            val useRawOnly = useRaw && effectivePreferRawOnly
-            val useJpeg = !useRawOnly && video == null
-
-            val sOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            val pSizes = streamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-            val videoSize = video?.let { v ->
-                VideoTest.streamSize(pSizes.map { it.width to it.height }, v.mode)?.let { Size(it.first, it.second) }
-                    ?: null.also { Log.w(TAG, "video test: camera $camId has no ${v.mode.streamWidth}x${v.mode.height} stream") }
-            }
-            val previewSize = videoSize ?: pickPreviewSize(pSizes)
             // Read adb debug properties off the main thread so bind() never blocks UI rendering.
             val (previewHdrProp, hlgGainProp, previewToneProp) = withContext(Dispatchers.IO) {
                 Triple(
@@ -605,31 +730,30 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     previewToneProperty,
                 )
             }
-            // HLG10 viewfinder source: the video test's own flag, or debug.silvr.preview_hdr for stills.
             val hlgAsked = if (video != null) video.hdr else PreviewHdr.parse(previewHdrProp)
-            val tenBit = Build.VERSION.SDK_INT >= 33 &&
-                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in caps
-            if (hlgAsked != null && !tenBit) Log.w(TAG, "preview hdr: camera $camId has no 10-bit output; staying sRGB")
-            val hlg = hlgAsked?.takeIf { tenBit }
-            val previewStreams = VideoTest.previewStreams(video = videoSize != null, hlg = hlg != null)
-            var previewStream = previewStreams.last()
-            val rawSize = if (useRaw) rawSizes.maxByOrNull { it.width * it.height } else null
-            val jpegSize = if (useJpeg) {
-                val jSizes = streamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-                pickJpegSize(jSizes)
-            } else {
-                null
-            }
 
-            var actualRaw = useRaw
-            var actualRawOnly = useRawOnly
             var opened: CameraDevice? = null
             var surfPrepared = false
+            var surf: Surface? = null
             var rReader: ImageReader? = null
+            var mrHandle: MultiResRawHandle? = null
             var jReader: ImageReader? = null
             var fjReader: ImageReader? = null
             var finalSession: CameraCaptureSession? = null
+            var finalRawReader: ImageReader? = null
+            var finalMultiRes: MultiResRawHandle? = null
+            var finalJpegReader: ImageReader? = null
+            var finalPhysicalId: String? = null
+            var finalPhysicalPreview = false
+            var actualRaw = false
+            var actualRawOnly = false
+            var finalPreviewStream = PreviewStream()
+            var finalPreviewSize = Size(1440, 1080)
+            var finalRawSize: Size? = null
+            var finalVideoSize: Size? = null
+            var finalHlg: app.silvr.gl.HlgSource? = null
             var committed = false
+
             try {
                 opened = openCameraDevice(camId)
                 if (opened == null) {
@@ -637,81 +761,349 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     return
                 }
 
-                val surf = renderer.prepareCameraSurface(previewSize.width, previewSize.height, effectiveFront, sOrient)
-                surfPrepared = true
-                rReader = rawSize?.let { sz ->
-                    // RAW video keeps up to four frames binning and needs slack beyond them.
-                    val rawSlack = if (rawTest != null || videoMode) 12 else 6
-                    ImageReader.newInstance(sz.width, sz.height, ImageFormat.RAW_SENSOR, rawSlack).apply {
-                        setOnImageAvailableListener({ reader -> takeRawImages(reader) }, cameraHandler)
+                // --- Tier 1: Seamless API 31+ MultiResolutionImageReader(RAW_SENSOR) ---
+                if (tryMultiResRaw) {
+                    val devCaps = devChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+                    val devOrient = devChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                    val pSizes = deviceStreamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                    val pSize = pickPreviewSize(pSizes)
+                    val tenBit = Build.VERSION.SDK_INT >= 33 &&
+                        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in devCaps
+                    val hlg = hlgAsked?.takeIf { tenBit }
+                    val streams = VideoTest.previewStreams(video = false, hlg = hlg != null)
+
+                    val candidateSurf = renderer.prepareCameraSurface(pSize.width, pSize.height, false, devOrient)
+                    surfPrepared = true
+                    surf = candidateSurf
+
+                    val rawSlack = 6
+                    val candidateMr = Api31MultiRes.createRawReader(
+                        chars = devChars,
+                        maxImages = rawSlack,
+                        executor = cameraExecutor,
+                    ) { reader, physId -> takeRawImages(reader, physId) }
+
+                    val wantJpeg = !effectivePreferRawOnly
+                    val candidateJpeg = if (wantJpeg) {
+                        val jsz = pickJpegSize(deviceStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+                        newJpegReader(jsz)
+                    } else {
+                        null
                     }
-                }
-                jReader = jpegSize?.let { sz ->
-                    ImageReader.newInstance(sz.width, sz.height, ImageFormat.JPEG, 2).apply {
-                        setOnImageAvailableListener({ reader ->
-                            val img = runCatching { reader.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                            val cap = activeCapture
-                            if (cap != null) cap.onJpegImage(img) else img.close()
-                        }, cameraHandler)
+                    mrHandle = candidateMr
+                    jReader = candidateJpeg
+
+                    var configured: CameraCaptureSession? = null
+                    if (candidateMr != null) {
+                        for ((i, candStream) in streams.withIndex()) {
+                            configured = configureSession(
+                                device = opened,
+                                preview = candidateSurf,
+                                raw = null,
+                                jpeg = candidateJpeg,
+                                stream = candStream,
+                                multiResRaw = candidateMr,
+                            )
+                            if (configured != null) {
+                                finalPreviewStream = candStream
+                                break
+                            }
+                            streams.getOrNull(i + 1)?.let { next ->
+                                Log.w(TAG, "multi-res RAW session refused with preview ${candStream.describe()}; trying ${next.describe()}")
+                            }
+                        }
+                    }
+
+                    if (configured != null && candidateMr != null) {
+                        finalSession = configured
+                        finalMultiRes = candidateMr
+                        finalJpegReader = candidateJpeg
+                        actualRaw = true
+                        actualRawOnly = effectivePreferRawOnly
+                        finalPreviewSize = pSize
+                        finalHlg = hlg
+                    } else {
+                        Log.w(TAG, "MultiResolutionImageReader RAW refused on camera $camId; falling back to per-lens binding")
+                        multiResRawFailedDevices += camId
+                        val oldMr = mrHandle
+                        val oldJ = jReader
+                        mrHandle = null
+                        jReader = null
+                        closeOnCameraThread(null, null, oldJ)
+                        oldMr?.let { runCatching { it.close() } }
+
+                        // If the requested lens is a different standalone camera ID, switch devices cleanly.
+                        if (chosenLens != null && chosenLens.openCameraId != camId) {
+                            closeOnCameraThread(null, opened)
+                            opened = null
+                            camId = chosenLens.openCameraId
+                            effectivePhysicalId = chosenLens.physicalId
+                            devChars = runCatching { manager.getCameraCharacteristics(camId) }.getOrNull() ?: return
+                            physMap = loadPhysicalCharsMap(devChars)
+                            opened = openCameraDevice(camId) ?: return
+                        } else {
+                            effectivePhysicalId = chosenLens?.physicalId
+                        }
                     }
                 }
 
-                var configured: CameraCaptureSession? = null
-                for ((i, candidate) in previewStreams.withIndex()) {
-                    configured = configureSession(opened, surf, rReader, jReader, candidate)
-                    if (configured != null) {
-                        previewStream = candidate
-                        break
+                // --- Tier 2 (Standalone / Logical Main) & Tier 3 (setPhysicalCameraId) ---
+                if (finalSession == null) {
+                    val activeDev = opened
+                    val activeDevStreamMap = devChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+                    val devCaps = devChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+                    val devOrient = devChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                    val devPreviewSizes = activeDevStreamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                    val devVideoSize = video?.let { v ->
+                        VideoTest.streamSize(devPreviewSizes.map { it.width to it.height }, v.mode)?.let { Size(it.first, it.second) }
+                            ?: null.also { Log.w(TAG, "video test: camera $camId has no ${v.mode.streamWidth}x${v.mode.height} stream") }
                     }
-                    previewStreams.getOrNull(i + 1)?.let { next ->
-                        Log.w(TAG, "session refused with preview ${candidate.describe()}${if (rReader != null) " and RAW" else ""}; trying ${next.describe()}")
+                    val devPreviewSize = devVideoSize ?: pickPreviewSize(devPreviewSizes)
+
+                    val physId = effectivePhysicalId
+                    val physChars = physId?.let { physMap[it] }
+                    val physStreamMap = physChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+
+                    if (physId != null && physChars != null && physStreamMap != null) {
+                        val physCaps = physChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+                        val physOrient = physChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: devOrient
+                        val physPreviewSizes = physStreamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                        val physPreviewSize = if (physPreviewSizes.isNotEmpty()) pickPreviewSize(physPreviewSizes) else devPreviewSize
+                        val physRawSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in physCaps
+                        val physRawSizes = if (physRawSupported) physStreamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
+                        val lensKey = chosenLens?.key ?: "$camId:$physId"
+                        val canPhysRaw = physRawSupported && physRawSizes.isNotEmpty() && lensKey !in physicalRawFailedKeys
+                        val useRaw = effectiveRaw && canPhysRaw && video == null
+                        val useRawOnly = useRaw && effectivePreferRawOnly
+                        val useJpeg = !useRawOnly && video == null
+                        val physRawSize = if (useRaw) physRawSizes.maxByOrNull { it.width * it.height } else null
+                        val physJpegSizes = physStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                        val physJpegSize = if (useJpeg && physJpegSizes.isNotEmpty()) pickJpegSize(physJpegSizes) else null
+
+                        val tenBitPhys = Build.VERSION.SDK_INT >= 33 &&
+                            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in physCaps
+                        val hlgPhys = hlgAsked?.takeIf { tenBitPhys }
+                        val physStreams = VideoTest.previewStreams(video = false, hlg = hlgPhys != null)
+
+                        // Tier 3a: Full physical session (preview + RAW [+ JPEG] all pinned to physId).
+                        if (physPreviewSizes.isNotEmpty()) {
+                            val pSurf = renderer.prepareCameraSurface(physPreviewSize.width, physPreviewSize.height, false, physOrient)
+                            surfPrepared = true
+                            surf = pSurf
+                            rReader = physRawSize?.let { sz -> newRawReader(sz, slack = 6, physicalId = physId) }
+                            jReader = physJpegSize?.let { sz -> newJpegReader(sz) }
+
+                            var configured: CameraCaptureSession? = null
+                            for (candStream in physStreams) {
+                                configured = configureSession(
+                                    device = activeDev,
+                                    preview = pSurf,
+                                    raw = rReader,
+                                    jpeg = jReader,
+                                    stream = candStream,
+                                    previewPhysicalId = physId,
+                                    rawPhysicalId = physId,
+                                    jpegPhysicalId = physId,
+                                )
+                                if (configured != null) {
+                                    finalPreviewStream = candStream
+                                    break
+                                }
+                            }
+                            if (configured != null) {
+                                finalSession = configured
+                                finalRawReader = rReader
+                                finalJpegReader = jReader
+                                finalPhysicalId = physId
+                                finalPhysicalPreview = true
+                                actualRaw = rReader != null
+                                actualRawOnly = useRawOnly && rReader != null
+                                finalPreviewSize = physPreviewSize
+                                finalRawSize = physRawSize
+                                finalHlg = hlgPhys
+                            } else {
+                                Log.w(TAG, "Full physical session refused for $camId:$physId; trying hybrid logical preview + physical RAW")
+                                val oldJ = jReader
+                                jReader = null
+                                closeOnCameraThread(null, null, oldJ)
+                            }
+                        }
+
+                        // Tier 3b: Hybrid session (logical preview + physical RAW [+ optional logical JPEG]).
+                        if (finalSession == null && useRaw && physRawSize != null) {
+                            val lSurf = renderer.prepareCameraSurface(devPreviewSize.width, devPreviewSize.height, false, devOrient)
+                            surfPrepared = true
+                            surf = lSurf
+                            if (rReader == null) rReader = newRawReader(physRawSize, slack = 6, physicalId = physId)
+                            jReader = if (useJpeg) {
+                                newJpegReader(pickJpegSize(activeDevStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()))
+                            } else {
+                                null
+                            }
+                            val tenBitDev = Build.VERSION.SDK_INT >= 33 &&
+                                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in devCaps
+                            val hlgDev = hlgAsked?.takeIf { tenBitDev }
+                            val devStreams = VideoTest.previewStreams(video = false, hlg = hlgDev != null)
+                            var configured: CameraCaptureSession? = null
+                            for (candStream in devStreams) {
+                                configured = configureSession(
+                                    device = activeDev,
+                                    preview = lSurf,
+                                    raw = rReader,
+                                    jpeg = jReader,
+                                    stream = candStream,
+                                    previewPhysicalId = null,
+                                    rawPhysicalId = physId,
+                                    jpegPhysicalId = null,
+                                )
+                                if (configured != null) {
+                                    finalPreviewStream = candStream
+                                    break
+                                }
+                            }
+                            if (configured != null) {
+                                finalSession = configured
+                                finalRawReader = rReader
+                                finalJpegReader = jReader
+                                finalPhysicalId = physId
+                                finalPhysicalPreview = false
+                                actualRaw = true
+                                actualRawOnly = useRawOnly
+                                finalPreviewSize = devPreviewSize
+                                finalRawSize = physRawSize
+                                finalHlg = hlgDev
+                            } else {
+                                Log.w(TAG, "Hybrid physical RAW session refused for $camId:$physId; falling back to logical JPEG")
+                                physicalRawFailedKeys += lensKey
+                                val oldR = rReader
+                                val oldJ = jReader
+                                rReader = null
+                                jReader = null
+                                closeOnCameraThread(null, null, oldR, oldJ)
+                            }
+                        }
+
+                        // Tier 3c: Logical JPEG fallback when physical RAW/preview failed.
+                        if (finalSession == null) {
+                            val lSurf = renderer.prepareCameraSurface(devPreviewSize.width, devPreviewSize.height, false, devOrient)
+                            surfPrepared = true
+                            surf = lSurf
+                            val fallbackJpeg = pickJpegSize(activeDevStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+                            fjReader = newJpegReader(fallbackJpeg)
+                            val fallbackSession = configureSession(activeDev, lSurf, null, fjReader, PreviewStream())
+                            if (fallbackSession == null) {
+                                Log.w(TAG, "Couldn't create Camera2 capture session for $camId")
+                                _ui.value = _ui.value.copy(ready = false)
+                                return
+                            }
+                            finalSession = fallbackSession
+                            finalRawReader = null
+                            finalJpegReader = fjReader
+                            finalPhysicalId = null
+                            finalPhysicalPreview = false
+                            actualRaw = false
+                            actualRawOnly = false
+                            finalPreviewStream = PreviewStream()
+                            finalPreviewSize = devPreviewSize
+                            finalRawSize = null
+                            finalHlg = null
+                        }
+                    } else {
+                        // Standard standalone camera / logical main / front camera / video mode.
+                        val rawSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in devCaps
+                        val rawSizes = if (rawSupported) activeDevStreamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
+                        val canRaw = rawSupported && rawSizes.isNotEmpty()
+                        val useRaw = effectiveRaw && canRaw && video == null
+                        val useRawOnly = useRaw && effectivePreferRawOnly
+                        val useJpeg = !useRawOnly && video == null
+
+                        val tenBit = Build.VERSION.SDK_INT >= 33 &&
+                            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in devCaps
+                        if (hlgAsked != null && !tenBit) Log.w(TAG, "preview hdr: camera $camId has no 10-bit output; staying sRGB")
+                        val hlg = hlgAsked?.takeIf { tenBit }
+                        val previewStreams = VideoTest.previewStreams(video = devVideoSize != null, hlg = hlg != null)
+                        val rawSize = if (useRaw) rawSizes.maxByOrNull { it.width * it.height } else null
+                        val jpegSize = if (useJpeg) {
+                            pickJpegSize(activeDevStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+                        } else {
+                            null
+                        }
+
+                        val sSurf = renderer.prepareCameraSurface(devPreviewSize.width, devPreviewSize.height, effectiveFront, devOrient)
+                        surfPrepared = true
+                        surf = sSurf
+                        rReader = rawSize?.let { sz ->
+                            val rawSlack = if (rawTest != null || videoMode) 12 else 6
+                            newRawReader(sz, slack = rawSlack, physicalId = null)
+                        }
+                        jReader = jpegSize?.let { sz -> newJpegReader(sz) }
+
+                        var configured: CameraCaptureSession? = null
+                        for ((i, candidate) in previewStreams.withIndex()) {
+                            configured = configureSession(activeDev, sSurf, rReader, jReader, candidate)
+                            if (configured != null) {
+                                finalPreviewStream = candidate
+                                break
+                            }
+                            previewStreams.getOrNull(i + 1)?.let { next ->
+                                Log.w(TAG, "session refused with preview ${candidate.describe()}${if (rReader != null) " and RAW" else ""}; trying ${next.describe()}")
+                            }
+                        }
+
+                        if (configured != null) {
+                            finalSession = configured
+                            finalRawReader = rReader
+                            finalJpegReader = jReader
+                            actualRaw = useRaw
+                            actualRawOnly = useRawOnly
+                            finalPreviewSize = devPreviewSize
+                            finalRawSize = rawSize
+                            finalVideoSize = devVideoSize
+                            finalHlg = hlg
+                        } else if (useRaw) {
+                            Log.w(TAG, "RAW session refused on camera $camId, falling back to JPEG")
+                            val oldR = rReader
+                            val oldJ = jReader
+                            rReader = null
+                            jReader = null
+                            closeOnCameraThread(null, null, oldR, oldJ)
+                            val fallbackJpeg = pickJpegSize(activeDevStreamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+                            fjReader = newJpegReader(fallbackJpeg)
+                            val fallbackSession = configureSession(activeDev, sSurf, null, fjReader, PreviewStream())
+                            if (fallbackSession == null) {
+                                Log.w(TAG, "Couldn't create Camera2 capture session for $camId")
+                                _ui.value = _ui.value.copy(ready = false)
+                                return
+                            }
+                            finalSession = fallbackSession
+                            finalRawReader = null
+                            finalJpegReader = fjReader
+                            actualRaw = false
+                            actualRawOnly = false
+                            finalPreviewStream = PreviewStream()
+                            finalPreviewSize = devPreviewSize
+                            finalRawSize = null
+                            finalVideoSize = devVideoSize
+                            finalHlg = null
+                        } else {
+                            Log.w(TAG, "Couldn't create Camera2 capture session for $camId")
+                            _ui.value = _ui.value.copy(ready = false)
+                            return
+                        }
                     }
-                }
-                val finalRawReader: ImageReader?
-                val finalJpegReader: ImageReader?
-                if (configured != null) {
-                    finalSession = configured
-                    finalRawReader = rReader
-                    finalJpegReader = jReader
-                } else if (useRaw) {
-                    Log.w(TAG, "RAW session refused on camera $camId, falling back to JPEG")
-                    val oldR = rReader
-                    val oldJ = jReader
-                    rReader = null
-                    jReader = null
-                    closeOnCameraThread(null, null, oldR, oldJ)
-                    val fallbackJpeg = pickJpegSize(streamMap.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
-                    fjReader = ImageReader.newInstance(fallbackJpeg.width, fallbackJpeg.height, ImageFormat.JPEG, 2).apply {
-                        setOnImageAvailableListener({ reader ->
-                            val img = runCatching { reader.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                            val cap = activeCapture
-                            if (cap != null) cap.onJpegImage(img) else img.close()
-                        }, cameraHandler)
-                    }
-                    val fallbackSession = configureSession(opened, surf, null, fjReader, PreviewStream())
-                    if (fallbackSession == null) {
-                        Log.w(TAG, "Couldn't create Camera2 capture session for $camId")
-                        _ui.value = _ui.value.copy(ready = false)
-                        return
-                    }
-                    finalSession = fallbackSession
-                    finalRawReader = null
-                    finalJpegReader = fjReader
-                    actualRaw = false
-                    actualRawOnly = false
-                } else {
-                    Log.w(TAG, "Couldn't create Camera2 capture session for $camId")
-                    _ui.value = _ui.value.copy(ready = false)
-                    return
                 }
 
+                val activeSensorChars = finalPhysicalId?.let { physMap[it] } ?: devChars
                 cameraDevice = opened
                 captureSession = finalSession
-                cameraChars = chars
+                deviceChars = devChars
+                cameraChars = activeSensorChars
+                physicalCharsMap = physMap
                 previewSurface = surf
                 rawReader = finalRawReader
+                multiResRawHandle = finalMultiRes
                 jpegReader = finalJpegReader
-                videoStreamSize = videoSize
+                videoStreamSize = finalVideoSize
                 committed = true
             } catch (e: CancellationException) {
                 throw e
@@ -722,18 +1114,35 @@ class CameraController(private val context: Context, private val renderer: Viewf
             } finally {
                 if (!committed) {
                     closeOnCameraThread(finalSession, opened, rReader, jReader, fjReader)
+                    mrHandle?.let { runCatching { it.close() } }
                     if (surfPrepared) renderer.releaseCameraSurface()
                 }
             }
+
+            val boundChars = cameraChars ?: devChars
+            val devCaps = devChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
             this.front = effectiveFront
             videoModeActive = videoMode
             rawActive = actualRaw
             rawOnly = actualRawOnly
-            manualSensorSupported = manualSensor
-            sensorOrientation = sOrient
-            activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
-            maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+            boundDeviceIsLogical = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in devCaps
+            boundLens = chosenLens
+            boundPhysicalId = finalPhysicalId
+            boundPhysicalPreview = finalPhysicalPreview
+            activePhysicalId = finalPhysicalId
+            activeOpticalZoom = when {
+                effectiveFront || lockSingleMain -> 1f
+                finalPhysicalId != null -> chosenLens?.opticalZoom ?: topo?.opticalZoomByCameraId?.get(finalPhysicalId) ?: 1f
+                finalMultiRes != null -> chosenLens?.opticalZoom ?: 1f
+                chosenLens != null && !boundDeviceIsLogical -> chosenLens.opticalZoom
+                else -> chosenLens?.opticalZoom ?: 1f
+            }
+            physicalRequestKeys = devChars.availablePhysicalCameraRequestKeys?.toSet().orEmpty()
+            physicalZoomRange = finalPhysicalId?.let { physMap[it] }?.let { readZoomRange(it) }
+
+            deviceActiveArray = devChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxAfRegions = devChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            maxAeRegions = devChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
             afRegions = null
             aeRegions = null
             tapFocusModeActive = false
@@ -742,64 +1151,60 @@ class CameraController(private val context: Context, private val renderer: Viewf
             meteredExposureNs = 0L
             meteredIso = 0
 
-            ois = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-                ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
             oisLogged = false
-            toneModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            toneModes = devChars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
             previewTone = PreviewTone.override(previewToneProp) ?: PreviewTone.choose(toneModes)
             srgbTonemap = when (previewTone) {
                 PreviewTone.Mode.ContrastCurveSrgb -> {
-                    val curve = PreviewTone.srgbCurve(PreviewTone.curvePoints(chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)))
+                    val curve = PreviewTone.srgbCurve(PreviewTone.curvePoints(devChars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)))
                     TonemapCurve(curve, curve, curve)
                 }
                 PreviewTone.Mode.ContrastCurveIdentity -> PreviewTone.identityCurve.let { TonemapCurve(it, it, it) }
                 else -> null
             }
-            faceDetectSimple = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            faceDetectSimple = devChars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
                 ?.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true
-            lensShadingMapSupported = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
-                ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
-            hasFlashUnit = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            hasFlashUnit = devChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
-            evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: android.util.Range(0, 0)
-            val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
+            evRange = devChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: android.util.Range(0, 0)
+            val evStep = devChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
             // A rebind of the same camera (back from another app) keeps its EV: published as 0, the
             // camera screen would save that 0 as the locked EV.
             evIndex = (keepEv / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
 
             zoomRatioSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
-            val zoomPair = if (videoMode) 1f to 1f else readZoomRange(chars)
-            minZoom = zoomPair.first
-            maxZoom = zoomPair.second
-            currentZoom = 1f.coerceIn(minZoom, maxZoom)
+                devChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+            val devZoomPair = if (videoMode) 1f to 1f else readZoomRange(devChars)
+            deviceMinZoom = devZoomPair.first
+            deviceMaxZoom = devZoomPair.second
 
-            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            hdrIsoBounds(isoRange?.lower, isoRange?.upper).let { (lo, hi) ->
-                minIso = lo
-                maxHdrIso = hi
+            val stops: List<Float>
+            if (!effectiveFront && !lockSingleMain && topo != null) {
+                minZoom = topo.minZoom
+                maxZoom = topo.maxZoom
+                currentZoom = initialDisplayZoom.coerceIn(minZoom, maxZoom)
+                stops = CameraLenses.buildZoomStops(topo.lenses, minZoom, maxZoom)
+            } else {
+                minZoom = devZoomPair.first
+                maxZoom = devZoomPair.second
+                currentZoom = 1f.coerceIn(minZoom, maxZoom)
+                stops = if (videoMode) listOf(1f) else CameraLenses.rangeBasedZoomStops(minZoom, maxZoom)
             }
-            advertisedMaxIso = isoRange?.upper ?: 0
-            val timeRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            minExposureNs = timeRange?.lower ?: 0L
-            maxExposureNs = timeRange?.upper ?: 0L
-            maxFrameDurationNs = chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 0L
-            precaptureSkipAfter = PrecaptureSequence.skipAfterFor(
-                chars.get(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH)?.toInt() ?: 0,
-            )
-            lensAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
 
-            calibration = runCatching { readCalibration(chars) }.getOrNull()
+            applySensorCharacteristics(boundChars, rawActive = actualRaw, explicitRawSize = finalRawSize)
+            precaptureSkipAfter = PrecaptureSequence.skipAfterFor(
+                devChars.get(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH)?.toInt() ?: 0,
+            )
+
             colorMemo.reset()
             renderer.cameraColor = CameraColor.IDENTITY
             renderer.hlgGain = PreviewHdr.gain(hlgGainProp) ?: app.silvr.film.Hlg.referenceWhiteGain.toFloat()
-            renderer.sourceHlg = if (previewStream.hlg) hlg else null
+            renderer.sourceHlg = if (finalPreviewStream.hlg) finalHlg else null
             when {
-                previewStream.hlg -> Log.i(TAG, "preview hdr: HLG10 stream, read through ${hlg}, gain ${renderer.hlgGain}")
-                hlg != null -> Log.w(TAG, "preview hdr: the camera refused HLG10${if (actualRaw) " with RAW" else ""}; the viewfinder stays sRGB")
+                finalPreviewStream.hlg -> Log.i(TAG, "preview hdr: HLG10 stream, read through $finalHlg, gain ${renderer.hlgGain}")
+                finalHlg != null -> Log.w(TAG, "preview hdr: the camera refused HLG10${if (actualRaw) " with RAW" else ""}; the viewfinder stays sRGB")
             }
-            rgbFromCamera = runCatching { sensorColor(chars) }.onFailure { Log.w(TAG, "no sensor colour", it) }.getOrNull()
-            runCatching { logCameraFacts(chars) }
+            runCatching { logCameraFacts(boundChars) }
 
             var hasBack = false
             var hasFrontCam = false
@@ -813,17 +1218,26 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 }
             }
 
-            shortestRawFrameNs = if (actualRaw && rawSize != null) {
-                runCatching { streamMap.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, rawSize) }.getOrDefault(0L)
-            } else {
-                0L
+            val digitalZoom = CameraLenses.computeDigitalZoom(
+                displayZoom = currentZoom,
+                opticalZoom = activeOpticalZoom,
+                maxDigitalZoom = chosenLens?.maxDigitalZoom ?: deviceMaxZoom,
+            )
+            desiredBind = cfg.copy(targetZoom = currentZoom, targetLens = chosenLens)
+
+            val bindModeLabel = when {
+                finalMultiRes != null -> "multi-res RAW"
+                finalPhysicalId != null && finalPhysicalPreview -> "physical=$finalPhysicalId (preview+RAW)"
+                finalPhysicalId != null -> "physical=$finalPhysicalId (logical preview + physical RAW)"
+                else -> "direct"
             }
             Log.i(
                 TAG,
-                "bound Camera2 id=$camId (${if (effectiveFront) "front" else "back"}, videoMode=$videoMode): " +
-                    "RAW=$actualRaw (rawOnly=$actualRawOnly, manual=$manualSensor, ${rawSize?.width ?: 0}x${rawSize?.height ?: 0}, " +
-                    "shortest frame ${shortestRawFrameNs / 1000} µs), " +
-                    "preview=${previewSize.width}x${previewSize.height} (${previewStream.describe()}), zoom=$minZoom-$maxZoom",
+                "bound Camera2 id=$camId [$bindModeLabel] (${if (effectiveFront) "front" else "back"}, videoMode=$videoMode): " +
+                    "RAW=$actualRaw (rawOnly=$actualRawOnly, manual=$manualSensorSupported, " +
+                    "${finalRawSize?.width ?: 0}x${finalRawSize?.height ?: 0}, shortest frame ${shortestRawFrameNs / 1000} µs), " +
+                    "preview=${finalPreviewSize.width}x${finalPreviewSize.height} (${finalPreviewStream.describe()}), " +
+                    "zoom=$currentZoom× (optical=${activeOpticalZoom}×, digital=${digitalZoom}×, range=$minZoom-$maxZoom, stops=$stops)",
             )
 
             _ui.value = CameraUi(
@@ -834,13 +1248,16 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 minZoom = minZoom,
                 maxZoom = maxZoom,
                 zoom = currentZoom,
+                opticalZoom = activeOpticalZoom,
+                digitalZoom = digitalZoom,
+                zoomStops = stops,
                 evMin = evRange.lower * evStep,
                 evMax = evRange.upper * evStep,
                 evStep = evStep,
                 ev = evIndex * evStep,
                 filmEv = filmEvFor(evStep),
                 raw = actualRaw,
-                hdr = actualRawOnly && manualSensor,
+                hdr = actualRawOnly && manualSensorSupported,
                 minIso = minIso,
                 maxIso = maxHdrIso,
                 minExposureNs = minExposureNs,
@@ -850,6 +1267,75 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
             applyPreviewRepeating()
         }
+    }
+
+    /** Updates sensor-specific calibration, exposure/ISO bounds, OIS, and aperture from [chars]. */
+    private fun applySensorCharacteristics(
+        chars: CameraCharacteristics,
+        rawActive: Boolean,
+        explicitRawSize: Size? = null,
+    ) {
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+        val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+        manualSensorSupported = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
+            (aeModes == null || CameraMetadata.CONTROL_AE_MODE_OFF in aeModes)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        ois = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        lensShadingMapSupported = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+            ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
+
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        hdrIsoBounds(isoRange?.lower, isoRange?.upper).let { (lo, hi) ->
+            minIso = lo
+            maxHdrIso = hi
+        }
+        advertisedMaxIso = isoRange?.upper ?: 0
+        val timeRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        minExposureNs = timeRange?.lower ?: 0L
+        maxExposureNs = timeRange?.upper ?: 0L
+        maxFrameDurationNs = chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 0L
+        lensAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
+
+        calibration = runCatching { readCalibration(chars) }.getOrNull()
+        rgbFromCamera = runCatching { sensorColor(chars) }.onFailure { Log.w(TAG, "no sensor colour", it) }.getOrNull()
+
+        val sMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val rSize = explicitRawSize ?: sMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width * it.height }
+        shortestRawFrameNs = if (rawActive && sMap != null && rSize != null) {
+            runCatching { sMap.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, rSize) }.getOrDefault(0L)
+        } else {
+            0L
+        }
+    }
+
+    private fun newRawReader(size: Size, slack: Int, physicalId: String?): ImageReader =
+        ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, slack).apply {
+            setOnImageAvailableListener({ reader -> takeRawImages(reader, physicalId) }, cameraHandler)
+        }
+
+    private fun newJpegReader(size: Size): ImageReader =
+        ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).apply {
+            setOnImageAvailableListener({ reader ->
+                val img = runCatching { reader.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                val cap = activeCapture
+                if (cap != null) cap.onJpegImage(CapturedImage(img, reader, null)) else img.close()
+            }, cameraHandler)
+        }
+
+    private fun loadPhysicalCharsMap(chars: CameraCharacteristics): Map<String, CameraCharacteristics> {
+        val ids = LinkedHashSet<String>()
+        runCatching { ids += chars.physicalCameraIds }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ids += Api31MultiRes.rawPhysicalCameraIds(chars)
+        }
+        if (ids.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, CameraCharacteristics>(ids.size)
+        for (pid in ids) {
+            runCatching { manager.getCameraCharacteristics(pid) }.getOrNull()?.let { map[pid] = it }
+        }
+        return map
     }
 
     private suspend fun attachLifecycleObserver(owner: LifecycleOwner) = withContext(Dispatchers.Main.immediate) {
@@ -910,12 +1396,17 @@ class CameraController(private val context: Context, private val renderer: Viewf
         if (cameraDevice === camera) {
             val session = captureSession
             val raw = rawReader
+            val mr = multiResRawHandle
             val jpeg = jpegReader
             cameraDevice = null
             captureSession = null
             rawReader = null
+            multiResRawHandle = null
             jpegReader = null
             previewSurface = null
+            boundPhysicalId = null
+            boundPhysicalPreview = false
+            activePhysicalId = null
             cameraHandler.removeCallbacks(focusResetRunnable)
             aePrecaptureWaiter?.done?.complete(Unit)
             aePrecaptureWaiter = null
@@ -929,12 +1420,14 @@ class CameraController(private val context: Context, private val renderer: Viewf
             }
             if (pendingWrites.isEmpty()) {
                 closeNow(null, null, raw, jpeg)
-            } else if (raw != null || jpeg != null) {
+                mr?.let { runCatching { it.close() } }
+            } else if (raw != null || jpeg != null || mr != null) {
                 lifecycleScope.launch {
                     withContext(NonCancellable) {
                         withTimeoutOrNull(FRAME_WRITE_DRAIN_MS) { ArrayList(pendingWrites).forEach { it.await() } }
                     }
                     closeOnCameraThread(null, null, raw, jpeg)
+                    mr?.let { withContext(NonCancellable + cameraDispatcher) { runCatching { it.close() } } }
                 }
             }
         }
@@ -946,10 +1439,15 @@ class CameraController(private val context: Context, private val renderer: Viewf
         raw: ImageReader?,
         jpeg: ImageReader?,
         stream: PreviewStream,
+        multiResRaw: MultiResRawHandle? = null,
+        previewPhysicalId: String? = null,
+        rawPhysicalId: String? = null,
+        jpegPhysicalId: String? = null,
     ): CameraCaptureSession? = suspendCancellableCoroutine { done ->
         val outputs = buildList {
             add(
                 OutputConfiguration(preview).apply {
+                    if (previewPhysicalId != null) setPhysicalCameraId(previewPhysicalId)
                     if (stream.videoUseCase && Build.VERSION.SDK_INT >= 33) {
                         streamUseCase = CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD.toLong()
                     }
@@ -958,8 +1456,22 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     }
                 },
             )
-            if (raw != null) add(OutputConfiguration(raw.surface))
-            if (jpeg != null) add(OutputConfiguration(jpeg.surface))
+            if (multiResRaw != null) {
+                addAll(multiResRaw.outputConfigurations())
+            } else if (raw != null) {
+                add(
+                    OutputConfiguration(raw.surface).apply {
+                        if (rawPhysicalId != null) setPhysicalCameraId(rawPhysicalId)
+                    },
+                )
+            }
+            if (jpeg != null) {
+                add(
+                    OutputConfiguration(jpeg.surface).apply {
+                        if (jpegPhysicalId != null) setPhysicalCameraId(jpegPhysicalId)
+                    },
+                )
+            }
         }
         var resumed = false
         val callback = object : CameraCaptureSession.StateCallback() {
@@ -1011,6 +1523,67 @@ class CameraController(private val context: Context, private val renderer: Viewf
         else -> "$mode"
     }
 
+    /** Returns the physical sub-camera's CaptureResult when available, falling back to [result]. */
+    private fun physicalCaptureResult(result: TotalCaptureResult, physicalId: String?): CaptureResult {
+        if (physicalId == null) return result
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Api31MultiRes.physicalTotalResult(result, physicalId)?.let { return it }
+        }
+        @Suppress("DEPRECATION")
+        result.physicalCameraResults[physicalId]?.let { return it }
+        return result
+    }
+
+    private fun <T> resultField(result: TotalCaptureResult, physResult: CaptureResult, key: CaptureResult.Key<T>): T? =
+        if (physResult !== result) physResult.get(key) ?: result.get(key) else result.get(key)
+
+    /** Tracks seamless logical multi-camera physical sensor switches (`LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`). */
+    private fun handleLogicalActivePhysicalChange(reportedPhys: String) {
+        if (reportedPhys == activePhysicalId) return
+        activePhysicalId = reportedPhys
+        val prevOis = ois
+        val physChars = physicalCharsMap[reportedPhys]
+        if (physChars != null) {
+            cameraChars = physChars
+            applySensorCharacteristics(physChars, rawActive = rawActive)
+            val kelvin = wbKelvin
+            if (kelvin != null) {
+                val cal = calibration
+                val rgb = rgbFromCamera
+                if (cal != null && rgb != null) {
+                    val ccm = cal.ccm(kelvin)
+                    renderer.cameraColor = CameraColor.correction(rgb, ccm)
+                    colorMemo.setManualCcm(ccm)
+                } else {
+                    colorMemo.reset()
+                }
+            } else {
+                colorMemo.reset()
+            }
+            if (kelvin != null || ois != prevOis) {
+                applyPreviewRepeating()
+            }
+        }
+        val opt = backTopology?.opticalZoomByCameraId?.get(reportedPhys)
+        if (opt != null && abs(opt - activeOpticalZoom) > 0.01f) {
+            activeOpticalZoom = opt
+        }
+        val dig = CameraLenses.computeDigitalZoom(currentZoom, activeOpticalZoom)
+        _ui.update { cur ->
+            if (!cur.ready || cur.front) cur
+            else cur.copy(
+                opticalZoom = activeOpticalZoom,
+                digitalZoom = dig,
+                hdr = rawOnly && manualSensorSupported,
+                minIso = minIso,
+                maxIso = maxHdrIso,
+                minExposureNs = minExposureNs,
+                maxExposureNs = maxExposureNs,
+                shortestRawFrameNs = shortestRawFrameNs,
+            )
+        }
+    }
+
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
             if (request.tag !== PRECAPTURE_TRIGGER) return
@@ -1020,14 +1593,22 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             rawRecorder?.onResult(result)
-            val af = result.get(CaptureResult.CONTROL_AF_STATE)
+            if (boundDeviceIsLogical && boundPhysicalId == null && !videoModeActive && !bracketing) {
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { physId ->
+                    if (physId != activePhysicalId) handleLogicalActivePhysicalChange(physId)
+                }
+            }
+            val physIdForMeta = boundPhysicalId ?: activePhysicalId
+            val physResult = physicalCaptureResult(result, physIdForMeta)
+
+            val af = resultField(result, physResult, CaptureResult.CONTROL_AF_STATE)
             val settled = af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
                 af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                 af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-            if (settled) result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { settledFocus = it }
+            if (settled) resultField(result, physResult, CaptureResult.LENS_FOCUS_DISTANCE)?.let { settledFocus = it }
             if (!bracketing) afSettled = settled
 
-            val aeReported = result.get(CaptureResult.CONTROL_AE_STATE)
+            val aeReported = resultField(result, physResult, CaptureResult.CONTROL_AE_STATE)
             val ae = aeReported ?: CaptureResult.CONTROL_AE_STATE_INACTIVE
             latestAeState = ae
             val waiter = aePrecaptureWaiter
@@ -1038,7 +1619,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
             if (!oisLogged) {
                 oisLogged = true
-                Log.i(TAG, "OIS: ${if (ois) "requested" else "not available"}, applied ${result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}")
+                Log.i(TAG, "OIS: ${if (ois) "requested" else "not available"}, applied ${resultField(result, physResult, CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}")
                 // The viewfinder takes the preview as plain sRGB of the scene and puts the film on
                 // top: a camera that ignores the sRGB request shows its own tone curve under the film
                 // (a suspect for RAW develops' shadows looking brighter than the viewfinder's).
@@ -1057,19 +1638,19 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 )
             }
             if (bracketing) return
-            result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
-                updateViewfinderColor(it, result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT))
+            resultField(result, physResult, CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
+                updateViewfinderColor(it, resultField(result, physResult, CaptureResult.SENSOR_NEUTRAL_COLOR_POINT))
             }
-            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.also { meteredExposureNs = it } ?: meteredExposureNs
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)?.also { meteredIso = it } ?: meteredIso
+            val expNs = resultField(result, physResult, CaptureResult.SENSOR_EXPOSURE_TIME)?.also { meteredExposureNs = it } ?: meteredExposureNs
+            val iso = resultField(result, physResult, CaptureResult.SENSOR_SENSITIVITY)?.also { meteredIso = it } ?: meteredIso
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastTelemetryPushMs >= TELEMETRY_INTERVAL_MS && expNs > 0L && iso > 0) {
                 lastTelemetryPushMs = nowMs
                 val faces = result.get(CaptureResult.STATISTICS_FACES)?.size ?: 0
-                val focusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                val focusD = resultField(result, physResult, CaptureResult.LENS_FOCUS_DISTANCE)
                 val lockedWb = wbKelvin != null
                 val est = if (!lockedWb) {
-                    val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+                    val gains = resultField(result, physResult, CaptureResult.COLOR_CORRECTION_GAINS)
                     val cal = calibration
                     if (gains != null && cal != null) {
                         cal.estimateKelvinAndTint(
@@ -1096,9 +1677,17 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     private fun buildBaseRequest(template: Int): CaptureRequest.Builder? {
         val device = cameraDevice ?: return null
-        val builder = runCatching { device.createCaptureRequest(template) }
-            .onFailure { Log.w(TAG, "createCaptureRequest($template) failed", it) }
-            .getOrNull() ?: return null
+        val physId = boundPhysicalId
+        val builder = if (physId != null && physicalRequestKeys.isNotEmpty()) {
+            runCatching { device.createCaptureRequest(template, setOf(physId)) }.getOrNull()
+                ?: runCatching { device.createCaptureRequest(template) }
+                    .onFailure { Log.w(TAG, "createCaptureRequest($template) failed", it) }
+                    .getOrNull()
+        } else {
+            runCatching { device.createCaptureRequest(template) }
+                .onFailure { Log.w(TAG, "createCaptureRequest($template) failed", it) }
+                .getOrNull()
+        } ?: return null
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         if (ois) builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
         applyZoom(builder)
@@ -1432,7 +2021,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
                         Log.i(TAG, "video capture: stopped before it started")
                         return@withLock
                     }
-                    val needsRebind = front || !rawActive || !rawOnly || rawReader == null || !videoModeActive || currentZoom != 1f
+                    val needsRebind = front || !rawActive || !rawOnly || rawReader == null || !videoModeActive ||
+                        currentZoom != 1f || boundPhysicalId != null || multiResRawHandle != null
                     val restore = if (needsRebind) desiredBind else null
                     if (needsRebind) {
                         val owner = restore?.owner ?: return@withLock
@@ -1448,7 +2038,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     val chars = cameraChars
                     if (reader == null || chars == null || captureSession == null) {
                         Log.w(TAG, "video capture: RAW video session didn't bind")
-                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
+                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode, targetZoom = it.targetZoom, requestedLens = it.targetLens) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
@@ -1461,7 +2051,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                     val binnedH = RawBin.binnedHeight(reader.height)
                     if (binnedW < 4 || binnedH < 2) {
                         Log.w(TAG, "video capture: RAW size ${reader.width}x${reader.height} is too small to bin")
-                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode) }
+                        restore?.let { bind(it.owner, it.front, it.raw, it.preferRawOnly, keepEv = _ui.value.ev, videoMode = it.videoMode, targetZoom = it.targetZoom, requestedLens = it.targetLens) }
                         _videoRecording.value = VideoRecordingState.Idle
                         return@withLock
                     }
@@ -1708,16 +2298,53 @@ class CameraController(private val context: Context, private val renderer: Viewf
         }
     }
 
-    /** API 30+ zooms with CONTROL_ZOOM_RATIO when supported (3A regions then in post-zoom coordinates), else a crop region. */
-    private fun usesZoomRatio(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatioSupported && maxZoom > minZoom
+    /** API 30+ zooms with CONTROL_ZOOM_RATIO when supported on the opened device (3A regions in post-zoom coordinates), else a crop region. */
+    private fun usesZoomRatio(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatioSupported && deviceMaxZoom > deviceMinZoom
+
+    /** Active RAW capture Surface, whether single-resolution [ImageReader] or API 31+ [MultiResolutionImageReader]. */
+    private fun rawCaptureSurface(): Surface? = multiResRawHandle?.surface ?: rawReader?.surface
 
     private fun applyZoom(builder: CaptureRequest.Builder) {
-        if (usesZoomRatio()) {
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom)
+        if (boundDeviceIsLogical) {
+            val logicalZoom = currentZoom.coerceIn(deviceMinZoom, deviceMaxZoom)
+            if (usesZoomRatio()) {
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, logicalZoom)
+            } else {
+                val array = deviceActiveArray ?: activeArray ?: return
+                val r = zoomCropRegion(array.width(), array.height(), logicalZoom)
+                builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(r[0], r[1], r[2], r[3]))
+            }
+            // In Tier 3a (preview + RAW pinned to a physical sub-camera), also apply sensor-local
+            // digital zoom via physical request keys when the HAL advertises them.
+            val physId = boundPhysicalId
+            if (physId != null && boundPhysicalPreview && physicalRequestKeys.isNotEmpty()) {
+                val sensorZoom = CameraLenses.computeDigitalZoom(currentZoom, activeOpticalZoom)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && CaptureRequest.CONTROL_ZOOM_RATIO in physicalRequestKeys) {
+                    val range = physicalZoomRange
+                    val clamped = if (range != null) sensorZoom.coerceIn(range.first, range.second) else sensorZoom
+                    runCatching { builder.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO, clamped, physId) }
+                } else if (CaptureRequest.SCALER_CROP_REGION in physicalRequestKeys) {
+                    val pArray = activeArray
+                    if (pArray != null) {
+                        val r = zoomCropRegion(pArray.width(), pArray.height(), sensorZoom)
+                        runCatching { builder.setPhysicalCameraKey(CaptureRequest.SCALER_CROP_REGION, Rect(r[0], r[1], r[2], r[3]), physId) }
+                    }
+                }
+            }
             return
         }
-        val array = activeArray ?: return
-        val r = zoomCropRegion(array.width(), array.height(), currentZoom)
+
+        // Standalone camera (Tier 2 discrete UW/Main/Tele lens, front camera, or single-lens device):
+        // zoom is sensor-local (`1×` at native optical stop, `2×` at 10× on a 5× telephoto).
+        val sensorZoom = CameraLenses.computeDigitalZoom(currentZoom, activeOpticalZoom, deviceMaxZoom)
+            .coerceIn(deviceMinZoom, deviceMaxZoom)
+        if (usesZoomRatio()) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, sensorZoom)
+            return
+        }
+        val array = deviceActiveArray ?: activeArray ?: return
+        val r = zoomCropRegion(array.width(), array.height(), sensorZoom)
         builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(r[0], r[1], r[2], r[3]))
     }
 
@@ -1832,19 +2459,110 @@ class CameraController(private val context: Context, private val renderer: Viewf
     /** The film's share of the user's compensation in EV, at [step] EV per index. */
     private fun filmEvFor(step: Float): Float = ExposureSplit.filmIndex(evIndex, plusOnFilm()) * step
 
-    fun setZoom(ratio: Float) {
+    /**
+     * Whether moving to [targetZoom] requires rebinding to a different physical rear lens (false
+     * for single-lens cameras, front camera, seamless `MultiResolutionImageReader` RAW sessions,
+     * seamless logical JPEG zoom, and digital zoom within the currently bound lens).
+     */
+    fun needsLensSwitch(targetZoom: Float): Boolean {
+        if (front || videoModeActive || activeVideoRecording != null) return false
+        val topo = backTopology ?: return false
+        if (topo.lenses.size <= 1) return false
+        val clamped = targetZoom.coerceIn(minZoom, maxZoom)
+        val targetLens = CameraLenses.selectLensForZoom(topo.lenses, clamped, boundLens, useHysteresis = false) ?: return false
+        return requiresSessionRebindForLens(topo, targetLens, clamped)
+    }
+
+    private fun requiresSessionRebindForLens(
+        topo: BackCameraTopology,
+        targetLens: CameraLens,
+        displayZoom: Float,
+    ): Boolean {
+        // Seamless Tier 1 MultiResolutionImageReader covers all its physical RAW lenses without rebinding.
+        if (multiResRawHandle != null && targetLens.coveredByMultiResRaw) return false
+        // Seamless logical JPEG covers everything inside the logical camera's zoom ratio range.
+        val cfg = desiredBind
+        if (cfg != null && !cfg.raw && boundDeviceIsLogical && boundPhysicalId == null &&
+            displayZoom in (topo.logicalMinZoom - 0.02f)..(topo.logicalMaxZoom + 0.02f)
+        ) {
+            return false
+        }
+        val current = boundLens ?: return false
+        return targetLens.key != current.key
+    }
+
+    @JvmOverloads
+    fun setZoom(ratio: Float, immediate: Boolean = false) {
         if (videoModeActive || activeVideoRecording != null) return
         val ui = _ui.value
         val r = ratio.coerceIn(ui.minZoom, ui.maxZoom)
+        val topo = if (!front) backTopology else null
+        val targetLens = if (topo != null && topo.lenses.size > 1) {
+            CameraLenses.selectLensForZoom(topo.lenses, r, boundLens, useHysteresis = !immediate)
+        } else {
+            boundLens
+        }
+        if (topo != null && targetLens != null && requiresSessionRebindForLens(topo, targetLens, r)) {
+            currentZoom = r
+            if (immediate) {
+                val nextDig = CameraLenses.computeDigitalZoom(r, targetLens.opticalZoom, targetLens.maxDigitalZoom)
+                _ui.value = ui.copy(zoom = r, opticalZoom = targetLens.opticalZoom, digitalZoom = nextDig)
+                scheduleLensSwitch(targetLens, r, delayMs = 0L)
+            } else {
+                // Keep the currently bound sensor digitally zooming during continuous pinch gestures
+                // so the viewfinder stays live until the debounced physical lens rebind settles.
+                val liveOpt = boundLens?.opticalZoom ?: activeOpticalZoom
+                val liveDig = CameraLenses.computeDigitalZoom(r, liveOpt, deviceMaxZoom)
+                _ui.value = ui.copy(zoom = r, opticalZoom = liveOpt, digitalZoom = liveDig)
+                cameraHandler.post { applyPreviewRepeating() }
+                scheduleLensSwitch(targetLens, r, delayMs = PINCH_LENS_SWITCH_DEBOUNCE_MS)
+            }
+            return
+        }
+
+        lensSwitchJob?.cancel()
+        lensSwitchJob = null
         currentZoom = r
-        _ui.value = ui.copy(zoom = r)
+        val opt = when {
+            front -> 1f
+            multiResRawHandle != null || (boundDeviceIsLogical && boundPhysicalId == null) -> {
+                activePhysicalId?.let { topo?.opticalZoomByCameraId?.get(it) }
+                    ?: targetLens?.opticalZoom
+                    ?: activeOpticalZoom
+            }
+            else -> boundLens?.opticalZoom ?: activeOpticalZoom
+        }
+        val dig = CameraLenses.computeDigitalZoom(r, opt, targetLens?.maxDigitalZoom ?: deviceMaxZoom)
+        _ui.value = ui.copy(zoom = r, opticalZoom = opt, digitalZoom = dig)
+        desiredBind = desiredBind?.copy(targetZoom = r)
         cameraHandler.post { applyPreviewRepeating() }
+    }
+
+    private fun scheduleLensSwitch(targetLens: CameraLens, targetZoom: Float, delayMs: Long) {
+        lensSwitchJob?.cancel()
+        lensSwitchJob = lifecycleScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            // Never tear down the session mid-capture or while a video recording holds the camera.
+            if (capturesInFlight.value > 0 || bracketing || recordingClaimsCamera || videoModeActive) return@launch
+            val cfg = desiredBind ?: return@launch
+            if (cfg.front || cfg.videoMode) return@launch
+            bind(
+                owner = cfg.owner,
+                front = false,
+                raw = cfg.raw,
+                preferRawOnly = cfg.preferRawOnly,
+                keepEv = _ui.value.ev,
+                videoMode = false,
+                targetZoom = targetZoom,
+                requestedLens = targetLens,
+            )
+        }
     }
 
     /** Focus and meter at a point given in the viewfinder's normalized coordinates (0..1, top-left). */
     @JvmOverloads
     fun focus(x: Float, y: Float, aspectPortrait: Float = SENSOR_PORTRAIT_ASPECT) {
-        val array = activeArray ?: return
+        val array = deviceActiveArray ?: activeArray ?: return
         val session = captureSession ?: return
         if (previewSurface == null) return
         val orient = ((sensorOrientation % 360) + 360) % 360
@@ -1855,8 +2573,13 @@ class CameraController(private val context: Context, private val renderer: Viewf
             SENSOR_PORTRAIT_ASPECT
         }
         val (su, sv) = mapViewfinderToSensor(x, y, aspectPortrait, front, sensorAspect, orient)
-        // 3A regions are relative to the active array: (0, 0) is its top-left, whatever its offset on the sensor.
-        val r = focusRegion(su, sv, 0, 0, array.width(), array.height(), currentZoom, usesZoomRatio())
+        val focusZoom = if (boundDeviceIsLogical) {
+            currentZoom.coerceIn(deviceMinZoom, deviceMaxZoom)
+        } else {
+            CameraLenses.computeDigitalZoom(currentZoom, activeOpticalZoom, deviceMaxZoom)
+        }
+        // 3A regions are relative to the opened device's active array: (0, 0) is its top-left.
+        val r = focusRegion(su, sv, 0, 0, array.width(), array.height(), focusZoom, usesZoomRatio())
         val rect = MeteringRectangle(r[0], r[1], r[2], r[3], 800)
 
         cameraHandler.post {
@@ -1898,18 +2621,21 @@ class CameraController(private val context: Context, private val renderer: Viewf
             onResult(false)
             return
         }
-        val wantRaw = rawActive && rawReader != null
+        val rawSurf = rawCaptureSurface()
+        val wantRaw = rawActive && rawSurf != null
         val wantJpeg = !rawOnly && jpegReader != null
         if (!wantRaw && !wantJpeg) {
             onResult(false)
             return
         }
         val isoCeiling = advertisedMaxIso
+        val captureZoom = currentZoom
+        val initialOptical = activeOpticalZoom
         capturesInFlight.update { it + 1 }
         updateCaptureActive()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                captureSingle(shot, session, chars, wantRaw, wantJpeg, isoCeiling, onExposureEnd, onResult)
+                captureSingle(shot, session, chars, rawSurf, wantRaw, wantJpeg, isoCeiling, captureZoom, initialOptical, onExposureEnd, onResult)
             } finally {
                 capturesInFlight.update { it - 1 }
                 updateCaptureActive()
@@ -1922,9 +2648,12 @@ class CameraController(private val context: Context, private val renderer: Viewf
         shot: Shot,
         session: CameraCaptureSession,
         chars: CameraCharacteristics,
+        rawSurface: Surface?,
         wantRaw: Boolean,
         wantJpeg: Boolean,
         isoCeiling: Int,
+        captureDisplayZoom: Float,
+        initialOpticalZoom: Float,
         onExposureEnd: () -> Unit,
         onResult: (Boolean) -> Unit,
     ) {
@@ -1950,8 +2679,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
             val req = buildBaseRequest(CameraDevice.TEMPLATE_STILL_CAPTURE) ?: return
             req.setTag(slot)
-            if (wantRaw) {
-                rawReader?.surface?.let { req.addTarget(it) }
+            if (wantRaw && rawSurface != null) {
+                req.addTarget(rawSurface)
                 if (lensShadingMapSupported) {
                     req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 }
@@ -1982,11 +2711,12 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 exifOrientation = exifOrientationFor(captureOrientationDegrees()),
                 totalSlots = 1,
                 onSlotDone = { s, result ->
-                    result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { capturedIso.set(it) }
-                    result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)?.let { capturedBoost.set(it) }
+                    val physRes = physicalCaptureResult(result, s.capturedPhysicalId ?: boundPhysicalId)
+                    resultField(result, physRes, CaptureResult.SENSOR_SENSITIVITY)?.let { capturedIso.set(it) }
+                    resultField(result, physRes, CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)?.let { capturedBoost.set(it) }
                     if (held != null) {
                         // A camera may shorten a long manual exposure: the log shows whether it did.
-                        val rTime = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: s.timeNs
+                        val rTime = resultField(result, physRes, CaptureResult.SENSOR_EXPOSURE_TIME) ?: s.timeNs
                         Log.i(TAG, "${shot.id}: shutter priority asked ${s.timeNs / 1000}µs/ISO${s.iso} actual ${rTime / 1000}µs/ISO${capturedIso.get()}")
                     }
                 },
@@ -1995,7 +2725,13 @@ class CameraController(private val context: Context, private val renderer: Viewf
             if (needFlashPrecapture) {
                 cameraHandler.post { applyPreviewRepeating() }
             }
-            if (ok && wantRaw) recordSensorGain(shot, capturedIso.get(), isoCeiling, capturedBoost.get())
+            if (ok && wantRaw) {
+                val effectiveCeiling = slot.capturedPhysicalId?.let { pid ->
+                    physicalCharsMap[pid]?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.upper
+                } ?: isoCeiling
+                recordSensorGain(shot, capturedIso.get(), effectiveCeiling, capturedBoost.get())
+                reconcileCapturedShotOptics(shot, slot.capturedPhysicalId, captureDisplayZoom, initialOpticalZoom)
+            }
             delivered = true
             onResult(ok && shot.source != null)
         } catch (e: CancellationException) {
@@ -2005,6 +2741,39 @@ class CameraController(private val context: Context, private val renderer: Viewf
         } finally {
             if (!delivered) onResult(false)
         }
+    }
+
+    /**
+     * Reconciles a captured shot's `opticalZoom` and `Recipe.zoom` against the physical sensor that
+     * actually produced its RAW frame (for example, when a logical camera's HAL stays on the 1×
+     * main sensor at 5× zoom because the subject is closer than the telephoto's minimum focus, or
+     * when a shutter tap fires while a physical lens switch is still settling).
+     */
+    private fun reconcileCapturedShotOptics(
+        shot: Shot,
+        capturedPhysicalId: String?,
+        displayZoom: Float,
+        fallbackOpticalZoom: Float,
+    ) {
+        if (front) return
+        val actualOptical = capturedPhysicalId?.let { backTopology?.opticalZoomByCameraId?.get(it) }
+            ?: fallbackOpticalZoom
+        val actualDigital = CameraLenses.computeDigitalZoom(displayZoom, actualOptical)
+        val current = shot.read() ?: return
+        if (abs(actualOptical - current.opticalZoom) <= 0.05f && abs(actualDigital - current.recipe.zoom) <= 0.02f) {
+            return
+        }
+        shot.update { info ->
+            info.copy(
+                opticalZoom = actualOptical,
+                recipe = info.recipe.copy(zoom = actualDigital),
+            )
+        }
+        Log.i(
+            TAG,
+            "${shot.id}: reconciled RAW optics${capturedPhysicalId?.let { " (physical=$it)" } ?: ""}: " +
+                "${actualOptical}× optical, ${actualDigital}× digital for ${displayZoom}× display zoom",
+        )
     }
 
     /**
@@ -2057,7 +2826,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
      * Whether RAW HDR can run now: RAW is bound and metered within manual ISO bounds, or shutter
      * priority holds a speed.
      */
-    val hdrReady: Boolean get() = rawActive && manualSensorSupported && rawReader != null && meteredExposureNs > 0 &&
+    val hdrReady: Boolean get() = rawActive && manualSensorSupported && rawCaptureSurface() != null && meteredExposureNs > 0 &&
         // Shutter priority holds the ISO within range itself, and the film takes what it can't reach.
         (activeShutterNs() != null || meteredIso in 1..maxHdrIso)
 
@@ -2077,7 +2846,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
     ): List<String>? {
         val session = captureSession ?: return null
         val chars = cameraChars ?: return null
-        val rReader = rawReader ?: return null
+        val rawSurface = rawCaptureSurface() ?: return null
         if (!hdrReady) return null
         if (recordingClaimsCamera) {
             Log.w(TAG, "RAW HDR: a recording holds the camera")
@@ -2086,6 +2855,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
         val t0 = meteredExposureNs
         val iso0 = meteredIso
+        val captureZoom = currentZoom
+        val initialOptical = activeOpticalZoom
         val brackets = mutableListOf<String>()
         val started = System.currentTimeMillis()
         bracketing = true
@@ -2131,7 +2902,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 slot.jpegPart?.delete()
                 val builder = buildBaseRequest(CameraDevice.TEMPLATE_STILL_CAPTURE) ?: return null
                 builder.setTag(slot)
-                builder.addTarget(rReader.surface)
+                builder.addTarget(rawSurface)
                 if (slot.jpegPart != null) {
                     jpegReader?.surface?.let { builder.addTarget(it) }
                     builder.set(CaptureRequest.JPEG_ORIENTATION, captureOrientationDegrees())
@@ -2159,9 +2930,10 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 exifOrientation = exifOrientationFor(captureOrientationDegrees()),
                 totalSlots = slots.size,
                 onSlotDone = { s, actualRes ->
-                    val rTime = actualRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: s.timeNs
-                    val rIso = actualRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: s.iso
-                    val rBoost = actualRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    val physRes = physicalCaptureResult(actualRes, s.capturedPhysicalId ?: boundPhysicalId)
+                    val rTime = resultField(actualRes, physRes, CaptureResult.SENSOR_EXPOSURE_TIME) ?: s.timeNs
+                    val rIso = resultField(actualRes, physRes, CaptureResult.SENSOR_SENSITIVITY) ?: s.iso
+                    val rBoost = resultField(actualRes, physRes, CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
                     s.rawTarget?.let { onFrame(it, s.timeNs, s.iso, longExposure) }
                     val now = System.currentTimeMillis()
                     Log.i(
@@ -2186,6 +2958,7 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 Log.w(TAG, "captureBurst timed out or failed")
                 return null
             }
+            reconcileCapturedShotOptics(shot, slots.firstOrNull()?.capturedPhysicalId, captureZoom, initialOptical)
             Log.i(TAG, "RAW HDR captureBurst (${requests.size} frames): ${System.currentTimeMillis() - started} ms")
             completed = true
             return brackets
@@ -2283,14 +3056,14 @@ class CameraController(private val context: Context, private val renderer: Viewf
      * exposure's 16 frames at 20 a second can outrun the disk. So this also runs whenever a
      * capture closes an image.
      */
-    private fun takeRawImages(reader: ImageReader) {
+    private fun takeRawImages(reader: ImageReader, physicalCameraId: String? = null) {
         while (true) {
             // Null when no frame waits; IllegalStateException while every image is held.
             val img = runCatching { reader.acquireNextImage() }.getOrNull() ?: return
             val cap = activeCapture
             val recorder = rawRecorder
             when {
-                cap != null -> cap.onRawImage(img)
+                cap != null -> cap.onRawImage(CapturedImage(img, reader, physicalCameraId))
                 recorder != null -> recorder.onImage(img)
                 else -> img.close()
             }
@@ -2307,11 +3080,15 @@ class CameraController(private val context: Context, private val renderer: Viewf
         totalSlots = totalSlots,
         io = ioPool,
         pendingWrites = pendingWrites,
-        timestampOf = { it.timestamp },
-        close = { image ->
-            image.close()
+        timestampOf = { it.image.timestamp },
+        close = { captured ->
+            captured.image.close()
             // A frame may be waiting for the image just freed ([takeRawImages]).
-            rawReader?.let { reader -> cameraHandler.post { takeRawImages(reader) } }
+            val reader = captured.sourceReader ?: rawReader
+            if (reader != null && reader !== jpegReader) {
+                val physId = captured.physicalCameraId
+                cameraHandler.post { takeRawImages(reader, physId) }
+            }
         },
         writeParts = { slot, raw, jpeg, result -> writeFrameParts(chars, exifOrientation, slot, raw, jpeg, result) },
         onSlotDone = onSlotDone,
@@ -2322,20 +3099,28 @@ class CameraController(private val context: Context, private val renderer: Viewf
         chars: CameraCharacteristics,
         exifOrientation: Int,
         slot: CaptureSlot,
-        raw: Image?,
-        jpeg: Image?,
+        raw: CapturedImage?,
+        jpeg: CapturedImage?,
         result: TotalCaptureResult,
     ) {
         if (raw != null && slot.rawPart != null) {
-            DngCreator(chars, result).use { dng ->
-                dng.setOrientation(exifOrientation)
-                slot.rawPart.outputStream().buffered(256 * 1024).use { out ->
-                    dng.writeImage(out, raw)
+            val rawPhysId = raw.physicalCameraId ?: boundPhysicalId
+            slot.capturedPhysicalId = rawPhysId
+            val dngChars = rawPhysId?.let { physicalCharsMap[it] } ?: chars
+            val dngResult = physicalCaptureResult(result, rawPhysId)
+            try {
+                writeDng(dngChars, dngResult, exifOrientation, raw.image, slot.rawPart)
+            } catch (e: IllegalArgumentException) {
+                if (dngResult !== result) {
+                    Log.w(TAG, "DngCreator rejected physical result for $rawPhysId; retrying with logical result", e)
+                    writeDng(dngChars, result, exifOrientation, raw.image, slot.rawPart)
+                } else {
+                    throw e
                 }
             }
         }
         if (jpeg != null && slot.jpegPart != null) {
-            val buf = jpeg.planes[0].buffer
+            val buf = jpeg.image.planes[0].buffer
             val bytes = ByteArray(buf.remaining())
             buf.get(bytes)
             slot.jpegPart.writeBytes(bytes)
@@ -2346,6 +3131,21 @@ class CameraController(private val context: Context, private val renderer: Viewf
                         saveAttributes()
                     }
                 }
+            }
+        }
+    }
+
+    private fun writeDng(
+        chars: CameraCharacteristics,
+        result: CaptureResult,
+        exifOrientation: Int,
+        image: Image,
+        target: File,
+    ) {
+        DngCreator(chars, result).use { dng ->
+            dng.setOrientation(exifOrientation)
+            target.outputStream().buffered(256 * 1024).use { out ->
+                dng.writeImage(out, image)
             }
         }
     }
@@ -2377,6 +3177,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
     }
 
     private suspend fun unbindNow() {
+        lensSwitchJob?.cancel()
+        lensSwitchJob = null
         stopVideoRecordingNow("camera unbound", rebind = false)
         stopVideoTestNow("camera unbound", rebind = false)
         bindMutex.withLock {
@@ -2415,13 +3217,18 @@ class CameraController(private val context: Context, private val renderer: Viewf
         val session = captureSession
         val device = cameraDevice
         val raw = rawReader
+        val mr = multiResRawHandle
         val jpeg = jpegReader
         // Cleared first, so the camera thread's callbacks stop sending requests to what is closing.
         captureSession = null
         cameraDevice = null
         rawReader = null
+        multiResRawHandle = null
         jpegReader = null
         previewSurface = null
+        boundPhysicalId = null
+        boundPhysicalPreview = false
+        activePhysicalId = null
         withContext(NonCancellable + cameraDispatcher) {
             cameraHandler.removeCallbacks(focusResetRunnable)
             // A flash capture waiting on precapture goes on, and finds no session.
@@ -2437,6 +3244,11 @@ class CameraController(private val context: Context, private val renderer: Viewf
             }
         }
         closeOnCameraThread(null, null, raw, jpeg)
+        if (mr != null) {
+            withContext(NonCancellable + cameraDispatcher) {
+                runCatching { mr.close() }.onFailure { e -> Log.w(TAG, "multi-res RAW reader close failed", e) }
+            }
+        }
         renderer.releaseCameraSurface()
     }
 
@@ -2453,6 +3265,98 @@ class CameraController(private val context: Context, private val renderer: Viewf
         session?.let { runCatching { it.close() }.onFailure { e -> Log.w(TAG, "capture session close failed", e) } }
         device?.let { runCatching { it.close() }.onFailure { e -> Log.w(TAG, "camera close failed", e) } }
         readers.forEach { r -> r?.let { runCatching { it.close() }.onFailure { e -> Log.w(TAG, "image reader close failed", e) } } }
+    }
+
+    /** Probes all rear cameras (both `cameraIdList` and logical `physicalCameraIds`) into a pure [BackCameraTopology]. */
+    private fun probeBackCameraTopology(): BackCameraTopology? {
+        val allIds = runCatching { manager.cameraIdList }.getOrNull() ?: return null
+        val openableSet = allIds.toSet()
+        val probes = mutableListOf<CameraProbeInfo>()
+        val probedIds = HashSet<String>()
+
+        fun probeOne(id: String, directlyOpenable: Boolean): CameraProbeInfo? {
+            if (!probedIds.add(id)) return null
+            val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: return null
+            val facing = chars.get(CameraCharacteristics.LENS_FACING)
+            if (facing != null && facing != CameraCharacteristics.LENS_FACING_BACK) return null
+
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet().orEmpty()
+            val isLogical = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in caps
+            val isMonochrome = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME in caps
+            val physIds = if (isLogical) runCatching { chars.physicalCameraIds }.getOrDefault(emptySet()) else emptySet()
+            val multiResRawIds = if (isLogical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Api31MultiRes.rawPhysicalCameraIds(chars)
+            } else {
+                emptySet()
+            }
+
+            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val previewSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+            val rawCap = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps
+            val rawSizes = if (rawCap) streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
+            val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+            val maxRawPx = rawSizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+            val maxJpegPx = jpegSizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+
+            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val activeFracW = if (pixelArray != null && pixelArray.width > 0 && activeRect != null && activeRect.width() > 0) {
+                activeRect.width().toFloat() / pixelArray.width.toFloat()
+            } else {
+                1f
+            }
+            val activeFracH = if (pixelArray != null && pixelArray.height > 0 && activeRect != null && activeRect.height() > 0) {
+                activeRect.height().toFloat() / pixelArray.height.toFloat()
+            } else {
+                1f
+            }
+            val (zMin, zMax) = readZoomRange(chars)
+
+            return CameraProbeInfo(
+                id = id,
+                directlyOpenable = directlyOpenable,
+                isLogical = isLogical,
+                physicalIds = physIds,
+                multiResRawPhysicalIds = multiResRawIds,
+                focalLengthMm = focal,
+                sensorWidthMm = physSize?.width ?: 0f,
+                sensorHeightMm = physSize?.height ?: 0f,
+                activeFractionW = activeFracW,
+                activeFractionH = activeFracH,
+                supportsRaw = rawCap && rawSizes.isNotEmpty(),
+                supportsColorOutput = previewSizes.isNotEmpty() && (rawSizes.isNotEmpty() || jpegSizes.isNotEmpty()),
+                isMonochrome = isMonochrome,
+                minZoom = zMin,
+                maxZoom = zMax,
+                maxRawPixels = maxRawPx,
+                maxJpegPixels = maxJpegPx,
+            )
+        }
+
+        val pendingPhysicals = LinkedHashSet<String>()
+        for (id in allIds) {
+            val info = probeOne(id, directlyOpenable = true) ?: continue
+            probes += info
+            for (pid in info.physicalIds) {
+                if (pid !in openableSet) pendingPhysicals += pid
+            }
+        }
+        for (pid in pendingPhysicals) {
+            probeOne(pid, directlyOpenable = false)?.let { probes += it }
+        }
+
+        val topo = CameraLenses.discoverBackCameraTopology(probes) ?: return null
+        Log.i(
+            TAG,
+            "back camera topology: primary=${topo.primaryCameraId}, logical=${topo.logicalCameraId}, " +
+                "multiResRaw=${topo.supportsMultiResRaw}, range=${topo.minZoom}×–${topo.maxZoom}×, " +
+                "lenses=[" + topo.lenses.joinToString { l ->
+                    "${l.opticalZoom}× (${l.key}, ${l.equiv35mm.roundToInt()}mm, RAW=${l.supportsRaw}, mr=${l.coveredByMultiResRaw})"
+                } + "]",
+        )
+        return topo
     }
 
     private fun selectCameraId(front: Boolean): String? {
@@ -2549,6 +3453,8 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     companion object {
         private const val TAG = "CameraController"
+        /** Debounce before rebinding across a physical lens boundary during continuous pinch-to-zoom. */
+        private const val PINCH_LENS_SWITCH_DEBOUNCE_MS = 120L
         /** How long a video test waits for the camera screen to have the camera open. */
         private const val VIDEO_READY_WAIT_MS = 10_000L
         private const val MAX_HANDHELD_NS = 66_666_667L
@@ -2849,3 +3755,53 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
 /** The Lab white balance cast the viewfinder previews ([CameraController.viewfinderCast]). */
 enum class ViewfinderCast { Off, Negative, FilmBalance }
+
+/** API-safe wrapper around Android 12+'s `MultiResolutionImageReader` so ART on API 29–30 never resolves API 31 symbols. */
+private interface MultiResRawHandle : AutoCloseable {
+    val surface: Surface
+    fun outputConfigurations(): Collection<OutputConfiguration>
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private object Api31MultiRes {
+    fun rawPhysicalCameraIds(chars: CameraCharacteristics): Set<String> {
+        val map = chars.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP) ?: return emptySet()
+        if (ImageFormat.RAW_SENSOR !in map.outputFormats) return emptySet()
+        return map.getOutputInfo(ImageFormat.RAW_SENSOR)
+            .mapTo(LinkedHashSet()) { it.physicalCameraId }
+            .filterTo(LinkedHashSet()) { it.isNotEmpty() }
+    }
+
+    fun createRawReader(
+        chars: CameraCharacteristics,
+        maxImages: Int,
+        executor: Executor,
+        onImageAvailable: (reader: ImageReader, physicalCameraId: String?) -> Unit,
+    ): MultiResRawHandle? {
+        val map = chars.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP) ?: return null
+        if (ImageFormat.RAW_SENSOR !in map.outputFormats) return null
+        val infos = map.getOutputInfo(ImageFormat.RAW_SENSOR)
+        if (infos.isEmpty()) return null
+        val distinctIds = infos.map { it.physicalCameraId }.filter { it.isNotEmpty() }.distinct()
+        if (distinctIds.size < 2) return null
+        val reader = runCatching {
+            MultiResolutionImageReader(infos, ImageFormat.RAW_SENSOR, maxImages)
+        }.onFailure {
+            Log.w("CameraController", "MultiResolutionImageReader(RAW_SENSOR) creation failed", it)
+        }.getOrNull() ?: return null
+        reader.setOnImageAvailableListener({ r ->
+            val physId = runCatching { reader.getStreamInfoForImageReader(r).physicalCameraId }.getOrNull()
+            onImageAvailable(r, physId?.ifEmpty { null })
+        }, executor)
+        return object : MultiResRawHandle {
+            override val surface: Surface get() = reader.surface
+            override fun outputConfigurations(): Collection<OutputConfiguration> =
+                OutputConfiguration.createInstancesForMultiResolutionOutput(reader)
+            override fun close() = reader.close()
+        }
+    }
+
+    fun physicalTotalResult(result: TotalCaptureResult, physicalId: String): TotalCaptureResult? =
+        result.physicalCameraTotalResults[physicalId]
+}
+

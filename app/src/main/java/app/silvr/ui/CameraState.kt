@@ -215,11 +215,15 @@ internal fun slowShutterNoticeDue(nowMs: Long, lastShownMs: Long?): Boolean =
     lastShownMs == null || nowMs - lastShownMs >= SLOW_SHUTTER_NOTICE_COOLDOWN_MS
 
 internal fun quickZoomStops(minZoom: Float, maxZoom: Float): List<Float> =
-    zoomStops(minZoom, maxZoom).take(3)
+    app.silvr.camera.CameraLenses.rangeBasedZoomStops(minZoom, maxZoom)
 
 internal fun activeZoomStopIndex(currentZoom: Float, stops: List<Float>): Int {
     if (stops.isEmpty()) return 0
-    return stops.indices.minByOrNull { abs(currentZoom - stops[it]) } ?: 0
+    val safeZoom = currentZoom.coerceAtLeast(0.05f)
+    return stops.indices.minByOrNull { idx ->
+        val s = stops[idx].coerceAtLeast(0.05f)
+        abs(kotlin.math.ln((safeZoom / s).toDouble()).toFloat())
+    } ?: 0
 }
 
 internal fun hasActiveDrawerOverrides(settings: SilvrSettings, cam: CameraUi): Boolean {
@@ -530,7 +534,9 @@ internal fun CameraViewfinder(
     val stepEv by rememberUpdatedState(onStepEv)
     val focusCenter by rememberUpdatedState(onFocusCenter)
     val toggleCompare by rememberUpdatedState(onToggleCompare)
-    val stops = remember(cam.minZoom, cam.maxZoom) { quickZoomStops(cam.minZoom, cam.maxZoom) }
+    val stops = remember(cam.zoomStops, cam.minZoom, cam.maxZoom) {
+        cam.zoomStops.ifEmpty { quickZoomStops(cam.minZoom, cam.maxZoom) }
+    }
 
     // The exposure scale shows while the finger drags for exposure and lingers as long as the
     // gesture feedback does, so the two never show at once. On short horizontal letterbox strips

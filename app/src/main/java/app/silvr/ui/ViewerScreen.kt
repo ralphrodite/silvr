@@ -407,12 +407,11 @@ private fun ViewerContent(
     val inGalleryTrash = if (entry.isClip) clipFacts?.inGalleryTrash == true else photoFacts?.inGalleryTrash == true
     val galleryMissing = if (entry.isClip) clipFacts?.galleryMissing == true else photoFacts?.galleryMissing == true
     val favorite = info.favorite
-    val zoom = info.recipe.zoom
-    val optics = when {
-        info.front -> "Front"
-        zoom > 1.01f -> "%.1f× tele".format(zoom)
-        else -> "Main 1×"
-    }
+    val optics = app.silvr.camera.CameraLenses.formatOpticsSummary(
+        front = info.front,
+        opticalZoom = info.opticalZoom,
+        digitalZoom = info.recipe.zoom,
+    )
     val currentClipState = if (entry.isClip) clipTileState(shot.id, info, clipProgress) else null
     val isDeveloping = if (currentClipState != null) currentClipState.status == ClipStatus.Developing else isEntryDeveloping(info)
     val isFailed = if (currentClipState != null) currentClipState.status == ClipStatus.Failed else isEntryFailed(info)
