@@ -174,6 +174,40 @@ class DecideReleaseGitTests(unittest.TestCase):
         res_dup = ar.decide_release(self.repo, beta_commits=5, stable_commits=15, force="stable")
         self.assertFalse(res_dup["should_release"])
 
+    def test_manual_only_stable_cuts_betas_without_auto_promoting_stable(self) -> None:
+        with self.assertRaises(ValueError):
+            ar.decide_release(self.repo, beta_commits=2, stable_commits=-1)
+
+        # Default cadence: 1 commit stays below 2-commit beta threshold.
+        _commit(self.repo, "first PR")
+        res = ar.decide_release(self.repo)
+        self.assertFalse(res["should_release"])
+        self.assertIn("manual-only", str(res["reason"]))
+
+        # 2nd commit cuts v0.2.0-beta.1.
+        _commit(self.repo, "second PR")
+        res = ar.decide_release(self.repo)
+        self.assertTrue(res["should_release"])
+        self.assertEqual(res["tag"], "v0.2.0-beta.1")
+        self.assertTrue(res["prerelease"])
+        _git(self.repo, "tag", "-a", "v0.2.0-beta.1", "-m", "v0.2.0-beta.1")
+
+        # Even after many more commits, stable_commits=0 keeps cutting betas and never auto-cuts stable.
+        for beta_num in (2, 3, 4):
+            _commit(self.repo, f"pr {beta_num}.a")
+            _commit(self.repo, f"pr {beta_num}.b")
+            res = ar.decide_release(self.repo)
+            self.assertTrue(res["should_release"])
+            self.assertEqual(res["tag"], f"v0.2.0-beta.{beta_num}")
+            self.assertTrue(res["prerelease"])
+            _git(self.repo, "tag", "-a", str(res["tag"]), "-m", str(res["tag"]))
+
+        # Promoting manually via force="stable" still produces v0.2.0 cleanly.
+        res_stable = ar.decide_release(self.repo, force="stable")
+        self.assertTrue(res_stable["should_release"])
+        self.assertEqual(res_stable["tag"], "v0.2.0")
+        self.assertFalse(res_stable["prerelease"])
+
 
 if __name__ == "__main__":
     unittest.main()
