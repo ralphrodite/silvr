@@ -80,6 +80,7 @@ import app.silvr.film.EditorSceneAnalyzer
 import app.silvr.film.FILM_MAKERS
 import app.silvr.film.FilmLibrary
 import app.silvr.film.SceneStockAdvisor
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.expressive.DevelopIndicator
 import app.silvr.ui.expressive.SilvrDialog
 import app.silvr.ui.expressive.SilvrFloatingToolbar
@@ -1086,7 +1087,7 @@ private fun Editor(
                 Box(
                     Modifier
                         .weight(1f)
-                        .glass(
+                        .adaptiveGlass(
                             cornerRadius = SilvrGlass.CornerFull,
                             tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
                             appearance = SilvrGlass.StillAppearance,
@@ -1134,7 +1135,7 @@ private fun Editor(
                     Box(
                         Modifier
                             .heightIn(min = SilvrSize.ButtonHeightSmall)
-                            .glass(
+                            .adaptiveGlass(
                                 cornerRadius = SilvrGlass.CornerFull,
                                 tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
                                 appearance = SilvrGlass.StillAppearance,

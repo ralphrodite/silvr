@@ -107,6 +107,12 @@ class DesignLintTest {
     )
 
     @Test
+    fun noUnicodeGlyphIconsInUi() = assertNone(
+        "Found Unicode triangle/chevron glyph icon in ui/ (use Material Symbols from Symbols.kt)",
+        scan(Regex("""["'][▾▸▼▲‹›]["']""")) { _, _ -> false },
+    )
+
+    @Test
     fun materialShapesOnlyInKit() = assertNone(
         "Found MaterialShapes, RoundedPolygon or Morph outside ui/expressive/ (keep the shape vocabulary in the kit)",
         scan(Regex("""MaterialShapes\.|RoundedPolygon|\bMorph\(""")) { path, _ -> path.startsWith("expressive/") },

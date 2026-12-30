@@ -91,6 +91,7 @@ import app.silvr.capture.orientFromExif
 import app.silvr.engine.NegsCatalog
 import app.silvr.film.BUILT_IN_PRESETS
 import app.silvr.film.VideoStocks
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.expressive.DevelopIndicator
 import app.silvr.ui.expressive.PredictiveBackScreen
 import app.silvr.ui.expressive.SilvrDialog
@@ -644,7 +645,7 @@ private fun ViewerContent(
                     Box(
                         Modifier
                             .weight(1f)
-                            .glass(
+                            .adaptiveGlass(
                                 cornerRadius = SilvrGlass.CornerFull,
                                 tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
                                 appearance = if (entry.isClip) SilvrGlass.LiveAppearance else SilvrGlass.StillAppearance,
@@ -715,7 +716,7 @@ private fun ViewerContent(
                         }
                     } else {
                         Box(
-                            Modifier.glass(
+                            Modifier.adaptiveGlass(
                                 cornerRadius = SilvrGlass.CornerFull,
                                 tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaPhoto),
                                 appearance = SilvrGlass.StillAppearance,

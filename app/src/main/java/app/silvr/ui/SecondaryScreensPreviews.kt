@@ -78,9 +78,20 @@ private fun sampleRawEntries(now: Long): List<Roll.RawEntry> {
 }
 
 @Composable
-private fun SettingsPreviewFrame(settings: SilvrSettings = SilvrSettings()) {
+private fun SettingsPreviewFrame(
+    settings: SilvrSettings = SilvrSettings(),
+    usage: Roll.Usage = remember {
+        Roll.Usage(
+            shots = 24,
+            bytes = 1_420_000_000L,
+            oldRawShots = 6,
+            oldRawBytes = 380_000_000L,
+            rawShots = 18,
+            rawBytes = 940_000_000L,
+        )
+    },
+) {
     val stock = remember { previewFilmStock("kodak_portra_400", "Kodak Portra 400", printName = "Kodak Portra Endura") }
-    val usage = remember { Roll.Usage(shots = 24, bytes = 1_420_000_000L, oldRawShots = 6, oldRawBytes = 380_000_000L) }
     SilvrTheme(filmTheme = FilmPalette.forStock(stock)) {
         SettingsContent(
             settings = settings,
@@ -102,6 +113,14 @@ private fun SettingsPreviewFrame(settings: SilvrSettings = SilvrSettings()) {
 @Composable
 fun SettingsPreview() {
     SettingsPreviewFrame()
+}
+
+@Preview(name = "Settings JPEG-only roll - Portra 400", widthDp = 412, heightDp = 915)
+@Composable
+fun SettingsJpegOnlyPreview() {
+    SettingsPreviewFrame(
+        usage = remember { Roll.Usage(shots = 3, bytes = 13_000_000L, oldRawShots = 0, oldRawBytes = 0L, rawShots = 0, rawBytes = 0L) },
+    )
 }
 
 @Preview(name = "Settings choices - Portra 400", widthDp = 412, heightDp = 1900, fontScale = 1.0f)
@@ -129,6 +148,28 @@ fun RawArchivePreview() {
             now = now,
             message = null,
             thumbnailFor = { entry -> if (entry.hdr) warmThumb else coolThumb },
+            onFilter = {},
+            onToggleSelecting = {},
+            onToggle = { _, _ -> },
+            onPurgeClick = {},
+            onBack = {},
+        )
+    }
+}
+
+@Preview(name = "RAW Archive Empty - Portra 400", widthDp = 412, heightDp = 915)
+@Composable
+fun RawArchiveEmptyPreview() {
+    val now = 1_780_000_000_000L
+    SilvrTheme(filmTheme = FilmPalette.forId("kodak_portra_400", name = "Kodak Portra 400")) {
+        RawFilesContent(
+            entries = emptyList(),
+            filter = RawFilter.All,
+            selecting = false,
+            selected = emptySet(),
+            now = now,
+            message = null,
+            thumbnailFor = { null },
             onFilter = {},
             onToggleSelecting = {},
             onToggle = { _, _ -> },

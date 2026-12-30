@@ -583,26 +583,45 @@ class Roll(private val root: File) {
     fun delete(shot: Shot): Boolean = shot.deleteDir()
 
     /**
-     * What the roll takes in app storage, and how much its old RAWs could free. [shots] counts the
-     * shots the roll shows ([RollBrowser.loadEntry]), so a shot whose RAW was purged, leaving only
-     * its gallery photo, isn't counted; [bytes] still includes what such a shot leaves behind.
+     * What the roll takes in app storage, and how much its kept and old RAWs take. [shots] counts
+     * the shots the roll shows ([RollBrowser.loadEntry]), so a shot whose RAW was purged, leaving
+     * only its gallery photo, isn't counted; [bytes] still includes what such a shot leaves behind.
+     * [rawShots] and [rawBytes] match [rawEntries] so Settings never invites the user into an empty
+     * RAW archive when only JPEG or clip shots are stored.
      */
-    class Usage(val shots: Int, val bytes: Long, val oldRawShots: Int, val oldRawBytes: Long)
+    class Usage(
+        val shots: Int,
+        val bytes: Long,
+        val oldRawShots: Int,
+        val oldRawBytes: Long,
+        val rawShots: Int = oldRawShots,
+        val rawBytes: Long = oldRawBytes,
+    )
 
     fun usage(now: Long = System.currentTimeMillis(), olderThanMs: Long = OLD_RAW_MS): Usage {
         var bytes = 0L
         var shown = 0
+        var rawShots = 0
+        var rawBytes = 0L
         var oldShots = 0
         var oldBytes = 0L
         for (shot in shots()) {
             bytes += shot.sizeBytes
             if (RollBrowser.loadEntry(shot) != null) shown++
-            if (isOld(shot, now, olderThanMs)) {
+            val info = shot.read()
+            if (info != null && info.clip == null) {
                 val raw = shot.rawBytes
-                if (raw > 0) { oldShots++; oldBytes += raw }
+                if (raw > 0L && !isRawBusy(info, now, BUSY_MS)) {
+                    rawShots++
+                    rawBytes += raw
+                }
+                if (raw > 0L && isOldInfo(info, now, olderThanMs)) {
+                    oldShots++
+                    oldBytes += raw
+                }
             }
         }
-        return Usage(shown, bytes, oldShots, oldBytes)
+        return Usage(shown, bytes, oldShots, oldBytes, rawShots, rawBytes)
     }
 
     /** A shot that still keeps its RAW, as the RAW files screen lists it. */
@@ -626,10 +645,7 @@ class Roll(private val root: File) {
         // Photos only: a clip keeps a RAW clip, not a DNG, and clipRawEntries lists it.
         if (info.clip != null) return@mapNotNull null
         val bytes = shot.rawBytes
-        val busy = info.brackets.isNotEmpty() ||
-            (info.needsDevelop && info.error == null) ||
-            (info.developed == null && info.error == null && now - info.takenAt < busyMs)
-        if (bytes == 0L || busy) null else RawEntry(shot, info.takenAt, bytes, info.rawGainEv > 0f, info.developed)
+        if (bytes == 0L || isRawBusy(info, now, busyMs)) null else RawEntry(shot, info.takenAt, bytes, info.rawGainEv > 0f, info.developed)
     }
 
     /** Removes the RAWs of [shots]; their photos stay in the gallery. Returns the bytes freed. */
@@ -642,15 +658,22 @@ class Roll(private val root: File) {
     fun removeOldRaws(now: Long = System.currentTimeMillis(), olderThanMs: Long = OLD_RAW_MS): Long =
         shots().filter { isOld(it, now, olderThanMs) }.sumOf { it.removeRaw() }
 
+    private fun isRawBusy(info: ShotInfo, now: Long, busyMs: Long): Boolean =
+        info.brackets.isNotEmpty() ||
+            (info.needsDevelop && info.error == null) ||
+            (info.developed == null && info.error == null && now - info.takenAt < busyMs)
+
+    private fun isOldInfo(info: ShotInfo, now: Long, olderThanMs: Long): Boolean = rawIsOld(
+        hasPhoto = info.developed != null,
+        waitingToMerge = info.brackets.isNotEmpty() || (info.needsDevelop && info.error == null),
+        info.takenAt,
+        now,
+        olderThanMs,
+    )
+
     private fun isOld(shot: Shot, now: Long, olderThanMs: Long): Boolean {
         val info = shot.read() ?: return false
-        return rawIsOld(
-            hasPhoto = info.developed != null,
-            waitingToMerge = info.brackets.isNotEmpty() || (info.needsDevelop && info.error == null),
-            info.takenAt,
-            now,
-            olderThanMs,
-        )
+        return isOldInfo(info, now, olderThanMs)
     }
 
     companion object {
