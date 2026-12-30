@@ -89,7 +89,25 @@ class RollTest {
         val listed = roll.rawEntries(now)
         assertEquals(listOf(old.id), listed.map { it.shot.id })
         assertEquals(1000L, listed.single().rawBytes)
+        val usage = roll.usage(now)
+        assertEquals(listed.size, usage.rawShots)
+        assertEquals(listed.sumOf { it.rawBytes }, usage.rawBytes)
         assertTrue(merging.raw.exists() && developing.raw.exists() && jpegOnly.cameraJpeg.exists())
+    }
+
+    @Test
+    fun usageReportsZeroRawsForJpegOnlyRoll() {
+        val roll = Roll(temp.newFolder("roll"))
+        shot(roll, now - 3 * day, raw = 0, jpeg = 500)
+        shot(roll, now - 2 * day, raw = 0, jpeg = 600)
+        shot(roll, now - 1 * day, raw = 0, jpeg = 700)
+        val usage = roll.usage(now)
+        assertEquals(3, usage.shots)
+        assertEquals(0, usage.rawShots)
+        assertEquals(0L, usage.rawBytes)
+        assertEquals(0, usage.oldRawShots)
+        assertTrue(usage.bytes >= 1800L)
+        assertTrue(roll.rawEntries(now).isEmpty())
     }
 
     @Test

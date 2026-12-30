@@ -38,7 +38,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.ModalBottomSheet
@@ -68,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -149,7 +155,6 @@ fun SilvrSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .border(Space.Hairline, scheme.onSurface.copy(alpha = SilvrGlass.SpecularRimAlpha), SilvrShape.SheetTop)
                 .padding(horizontal = Space.x4)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(Space.x4),
@@ -303,13 +308,13 @@ internal fun listRowShape(index: Int, count: Int): Shape = when {
 
 /** A section header in the film tint (Settings, sheets). */
 @Composable
-fun SectionHeader(text: String, modifier: Modifier = Modifier) {
+fun SectionHeader(text: String, modifier: Modifier = Modifier, first: Boolean = false) {
     Text(
         text,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
         modifier = modifier
-            .padding(start = Space.x1, top = Space.x5, bottom = Space.x2)
+            .padding(start = Space.x1, top = if (first) Space.x2 else Space.x5, bottom = Space.x2)
             .semantics { heading() },
     )
 }
@@ -323,10 +328,11 @@ fun ListGroup(
     count: Int,
     modifier: Modifier = Modifier,
     title: String? = null,
+    first: Boolean = false,
     row: @Composable (index: Int, shape: Shape) -> Unit,
 ) {
     Column(modifier.fillMaxWidth()) {
-        if (title != null) SectionHeader(title)
+        if (title != null) SectionHeader(title, first = first)
         Column(verticalArrangement = Arrangement.spacedBy(SilvrSize.ListGap)) {
             for (index in 0 until count) row(index, listRowShape(index, count))
         }
@@ -344,6 +350,7 @@ fun ListRow(
     valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     leading: Symbol? = null,
     leadingContent: (@Composable () -> Unit)? = null,
+    showChevron: Boolean = false,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -372,16 +379,188 @@ fun ListRow(
                     modifier = Modifier.size(SilvrSize.Icon),
                 )
             }
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Space.x1)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
                 if (description != null) {
                     Text(description, style = MaterialTheme.typography.bodySmall, color = onSurfaceVariant)
                 }
             }
-            if (value != null) {
-                Text(value, style = MaterialTheme.typography.bodyMedium, color = valueColor, maxLines = 1)
+            if (value != null || (showChevron && onClick != null && trailing == null)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.x1),
+                ) {
+                    if (value != null) {
+                        Text(
+                            value,
+                            style = if (showChevron) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium,
+                            color = valueColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (showChevron && onClick != null && trailing == null) {
+                        Icon(
+                            painterResource(Symbol.ChevronForward.res),
+                            contentDescription = null,
+                            tint = onSurfaceVariant,
+                            modifier = Modifier.size(SilvrSize.IconCheckSmall),
+                        )
+                    }
+                }
             }
             trailing?.invoke()
+        }
+    }
+}
+
+/**
+ * Segmented list-group picker row: shows [title], optional [description], and a trailing tonal
+ * value pill with a Material Symbol chevron. Tapping anywhere on the row opens a film-harmonized
+ * [SilvrSheet] presenting every option as a spacious segmented radio row with clear selection state.
+ */
+@Composable
+fun <T> PickerListRow(
+    title: String,
+    options: List<T>,
+    selected: T,
+    label: (T) -> String,
+    onSelect: (T) -> Unit,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    optionNote: ((T) -> String?)? = null,
+    leading: Symbol? = null,
+) {
+    val haptics = LocalHaptics.current
+    val scheme = MaterialTheme.colorScheme
+    var expanded by remember { mutableStateOf(false) }
+
+    ListRow(
+        title = title,
+        shape = shape,
+        modifier = modifier,
+        description = description,
+        leading = leading,
+        onClick = {
+            haptics?.tick()
+            expanded = true
+        },
+        trailing = {
+            Surface(
+                shape = SilvrShape.Full,
+                color = scheme.secondaryContainer,
+                contentColor = scheme.onSecondaryContainer,
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = Space.x3, end = Space.x2, top = Space.x1, bottom = Space.x1),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.x1),
+                ) {
+                    Text(
+                        text = label(selected),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        painterResource(Symbol.ChevronUp.res),
+                        contentDescription = null,
+                        tint = scheme.onSecondaryContainer.copy(alpha = 0.78f),
+                        modifier = Modifier
+                            .size(SilvrSize.IconCheckSmall)
+                            .graphicsLayer { rotationZ = 180f },
+                    )
+                }
+            }
+        },
+    )
+
+    if (expanded) {
+        SilvrSheet(
+            title = title,
+            note = label(selected),
+            onDismiss = { expanded = false },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = SilvrSize.SheetMaxHeight)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = Space.x4),
+            ) {
+                ListGroup(
+                    count = options.size,
+                    modifier = Modifier.selectableGroup(),
+                ) { index, optionShape ->
+                    val option = options[index]
+                    val isSelected = option == selected
+                    val note = optionNote?.invoke(option)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = SilvrSize.ListRowMin)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    expanded = false
+                                    if (!isSelected) {
+                                        haptics?.selection()
+                                        onSelect(option)
+                                    }
+                                },
+                            ),
+                        shape = optionShape,
+                        color = if (isSelected) scheme.primaryContainer else scheme.surfaceContainer,
+                        contentColor = if (isSelected) scheme.onPrimaryContainer else scheme.onSurface,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = Space.x4, vertical = Space.x3),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Space.x4),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(Space.x1),
+                            ) {
+                                Text(
+                                    text = label(option),
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                if (note != null) {
+                                    Text(
+                                        text = note,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isSelected) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(SilvrSize.Badge)
+                                    .then(
+                                        if (isSelected) {
+                                            Modifier.background(scheme.primary, SilvrShape.Full)
+                                        } else {
+                                            Modifier.border(Space.StateStroke, scheme.outline, SilvrShape.Full)
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isSelected) {
+                                    Icon(
+                                        painterResource(Symbol.Check.res),
+                                        contentDescription = null,
+                                        tint = scheme.onPrimary,
+                                        modifier = Modifier.size(SilvrSize.TileBadgeIcon),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -514,6 +693,7 @@ fun SilvrCollapsingTopBar(
     scrollBehavior: TopAppBarScrollBehavior,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    tabularSubtitle: Boolean = false,
     backDescription: String = "Back",
     actions: @Composable RowScope.() -> Unit = {},
 ) {
@@ -529,8 +709,10 @@ fun SilvrCollapsingTopBar(
         },
         subtitle = if (subtitle != null) {
             {
+                val baseStyle = LocalTextStyle.current
                 Text(
                     subtitle,
+                    style = if (tabularSubtitle) baseStyle.copy(fontFeatureSettings = "tnum") else baseStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

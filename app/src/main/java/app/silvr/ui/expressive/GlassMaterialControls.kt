@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,13 +23,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -55,14 +53,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -91,8 +90,8 @@ import kotlin.math.roundToInt
 
 /**
  * Floating refractive MaterialGlass sheet rendered directly inside an active [app.silvr.glass.GlassScope]
- * (replaces opaque `ModalBottomSheet` over the live viewfinder). Supports tap-outside scrim dismiss,
- * system back, swipe-down drag on the header, and optional built-in Compose M3 [PrimaryTabRow] tabs.
+ * over the live viewfinder. Supports tap-outside scrim dismiss, system back, swipe-down drag on
+ * the header, and built-in Compose M3 [PrimaryTabRow] tabs.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -183,7 +182,7 @@ fun GlassFloatingSheet(
                         .width(SilvrSize.DragHandleWidth)
                         .height(SilvrSize.DragHandleHeight)
                         .clip(SilvrShape.Full)
-                        .background(Color.White.copy(alpha = SilvrGlass.DragHandleAlpha))
+                        .background(SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.DragHandleAlpha))
                         .align(Alignment.CenterHorizontally),
                 )
                 Row(
@@ -215,7 +214,7 @@ fun GlassFloatingSheet(
                     selectedTabIndex = safeIndex,
                     containerColor = Color.Transparent,
                     contentColor = SilvrColors.onPhotoMatte,
-                    divider = { HorizontalDivider(color = Color.White.copy(alpha = SilvrGlass.HairlineAlpha)) },
+                    divider = { HorizontalDivider(color = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha)) },
                     indicator = {
                         TabRowDefaults.PrimaryIndicator(
                             modifier = Modifier.tabIndicatorOffset(safeIndex, matchContentSize = true),
@@ -258,7 +257,7 @@ fun GlassFloatingSheet(
     }
 }
 
-/** Built-in Compose Material 3 [SingleChoiceSegmentedButtonRow] styled cleanly for glass surfaces. */
+/** Built-in Compose Material 3 [SingleChoiceSegmentedButtonRow] harmonized for glass camera controls. */
 @Composable
 fun <T> GlassM3SegmentedChoice(
     options: List<T>,
@@ -272,19 +271,21 @@ fun <T> GlassM3SegmentedChoice(
     dimmedSelected: Boolean = false,
 ) {
     val haptics = LocalHaptics.current
-    val activeBg = if (dimmedSelected) {
-        SilvrColors.liveContainer.copy(alpha = SilvrGlass.TintAlphaPanel)
-    } else {
-        Color.White.copy(alpha = SilvrGlass.TintAlphaGlassActive)
-    }
-    val activeFg = if (dimmedSelected) SilvrColors.onLiveContainer else SilvrColors.onPhotoMatte
+    val scheme = MaterialTheme.colorScheme
+    val activeBg = if (dimmedSelected) SilvrColors.liveContainer else scheme.primaryContainer
+    val activeFg = if (dimmedSelected) SilvrColors.onLiveContainer else scheme.onPrimaryContainer
     val activeBorder = if (dimmedSelected) {
-        SilvrColors.onLiveContainer.copy(alpha = SilvrGlass.ActiveRimAlpha)
+        SilvrColors.live.copy(alpha = SilvrGlass.ActiveRimAlpha)
     } else {
-        Color.White.copy(alpha = SilvrGlass.ActiveRimAlpha)
+        scheme.primary.copy(alpha = SilvrGlass.ActiveRimAlpha)
     }
-    val hairline = Color.White.copy(alpha = SilvrGlass.HairlineAlpha)
-    val showCheck = options.size <= 4
+    val hairline = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha)
+    val showCheck = options.size <= 3
+    val itemPadding = if (options.size >= 4) {
+        PaddingValues(horizontal = Space.x2, vertical = Space.Zero)
+    } else {
+        SegmentedButtonDefaults.ContentPadding
+    }
 
     SingleChoiceSegmentedButtonRow(
         modifier = modifier
@@ -305,6 +306,7 @@ fun <T> GlassM3SegmentedChoice(
                 },
                 enabled = itemEnabled,
                 shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                contentPadding = itemPadding,
                 icon = {
                     if (on && showCheck) {
                         Icon(
@@ -318,7 +320,7 @@ fun <T> GlassM3SegmentedChoice(
                     activeContainerColor = activeBg,
                     activeContentColor = activeFg,
                     activeBorderColor = activeBorder,
-                    inactiveContainerColor = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassChip),
+                    inactiveContainerColor = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.TintAlphaGlassChip),
                     inactiveContentColor = SilvrColors.onPhotoMatteVariant,
                     inactiveBorderColor = hairline,
                     disabledInactiveContainerColor = Color.Transparent,
@@ -354,7 +356,8 @@ fun <T> GlassM3ChipChoice(
     optionDescription: ((T) -> String)? = null,
 ) {
     val haptics = LocalHaptics.current
-    val hairline = Color.White.copy(alpha = SilvrGlass.HairlineAlpha)
+    val scheme = MaterialTheme.colorScheme
+    val hairline = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -391,17 +394,17 @@ fun <T> GlassM3ChipChoice(
                     }
                 } else null,
                 colors = FilterChipDefaults.filterChipColors(
-                    containerColor = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassChip),
+                    containerColor = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.TintAlphaGlassChip),
                     labelColor = SilvrColors.onPhotoMatte,
-                    selectedContainerColor = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassActive),
-                    selectedLabelColor = SilvrColors.onPhotoMatte,
-                    selectedLeadingIconColor = SilvrColors.onPhotoMatte,
+                    selectedContainerColor = scheme.primaryContainer,
+                    selectedLabelColor = scheme.onPrimaryContainer,
+                    selectedLeadingIconColor = scheme.onPrimaryContainer,
                 ),
                 border = FilterChipDefaults.filterChipBorder(
                     enabled = true,
                     selected = on,
                     borderColor = hairline,
-                    selectedBorderColor = Color.White.copy(alpha = SilvrGlass.ActiveRimAlpha),
+                    selectedBorderColor = scheme.primary.copy(alpha = SilvrGlass.ActiveRimAlpha),
                     borderWidth = Space.StateStroke,
                 ),
                 modifier = Modifier.semantics {
@@ -413,7 +416,11 @@ fun <T> GlassM3ChipChoice(
     }
 }
 
-/** Built-in Compose Material 3 [Slider] for EV over translucent MaterialGlass controls. */
+/**
+ * Built-in Compose Material 3 centred [Slider] for EV over translucent MaterialGlass controls:
+ * anchors at `0.0 EV` with zero misleading active fill at default, draws whole-stop ticks only,
+ * and ticks haptically across each camera step and the zero detent.
+ */
 @Composable
 fun GlassM3ExposureControl(
     ev: Float,
@@ -426,6 +433,8 @@ fun GlassM3ExposureControl(
 ) {
     val haptics = LocalHaptics.current
     val scheme = MaterialTheme.colorScheme
+    val range = min..max
+    val centred = min < 0f && 0f < max
     val shifted = abs(ev) > 0.05f
     var lastHapticStep by remember(min, step) {
         mutableFloatStateOf(if (step > 0f) (ev / step).roundToInt().toFloat() else ev)
@@ -437,7 +446,7 @@ fun GlassM3ExposureControl(
         else -> "−%.1f EV".format(abs(ev))
     }
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.x1)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.Zero)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -451,7 +460,7 @@ fun GlassM3ExposureControl(
                 Text(
                     text = evText,
                     style = Silvr.tabular.note,
-                    color = if (shifted) SilvrColors.live else SilvrColors.onPhotoMatte,
+                    color = if (shifted) SilvrColors.live else SilvrColors.onPhotoMatteVariant,
                 )
                 TextButton(
                     onClick = {
@@ -459,11 +468,13 @@ fun GlassM3ExposureControl(
                         onReset()
                     },
                     enabled = shifted,
+                    contentPadding = PaddingValues(horizontal = Space.x2),
+                    modifier = Modifier.defaultMinSize(minHeight = SilvrSize.TouchTarget),
                 ) {
                     Text(
                         text = "Reset",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (shifted) SilvrColors.onPhotoMatte else SilvrColors.onPhotoMatteVariant.copy(alpha = 0.55f),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (shifted) scheme.primary else SilvrColors.onPhotoMatteVariant.copy(alpha = 0.40f),
                     )
                 }
             }
@@ -472,7 +483,7 @@ fun GlassM3ExposureControl(
             val sliderState = rememberSliderState(
                 value = ev.coerceIn(min, max),
                 steps = stepCount,
-                trackRange = min..max,
+                trackRange = range,
             )
             val clampedEv = ev.coerceIn(min, max)
             LaunchedEffect(clampedEv) {
@@ -480,6 +491,13 @@ fun GlassM3ExposureControl(
                     sliderState.value = clampedEv
                 }
             }
+            val colors = SliderDefaults.colors(
+                thumbColor = scheme.primary,
+                activeTrackColor = scheme.primary,
+                inactiveTrackColor = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha),
+                activeTickColor = scheme.onPrimary,
+                inactiveTickColor = SilvrColors.onPhotoMatteVariant.copy(alpha = 0.45f),
+            )
             Slider(
                 state = sliderState,
                 onValueChange = { raw ->
@@ -496,13 +514,19 @@ fun GlassM3ExposureControl(
                     }
                     onEv(snapped)
                 },
-                colors = SliderDefaults.colors(
-                    thumbColor = SilvrColors.onPhotoMatte,
-                    activeTrackColor = scheme.primary,
-                    inactiveTrackColor = Color.White.copy(alpha = SilvrGlass.HairlineAlpha),
-                    activeTickColor = Color.White.copy(alpha = 0.55f),
-                    inactiveTickColor = Color.White.copy(alpha = 0.30f),
-                ),
+                colors = colors,
+                track = { state ->
+                    val drawTick: DrawScope.(Offset, Color) -> Unit = { offset, color ->
+                        if (size.width > 0f && showsTick(offset.x / size.width, range, stepCount, tickEvery = 1f)) {
+                            drawCircle(color = color, center = offset, radius = SliderDefaults.TickSize.toPx() / 2f)
+                        }
+                    }
+                    if (centred) {
+                        SliderDefaults.CenteredTrack(sliderState = state, colors = colors, enabled = true, drawTick = drawTick)
+                    } else {
+                        SliderDefaults.Track(sliderState = state, colors = colors, enabled = true, drawTick = drawTick)
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .semantics { contentDescription = "Exposure compensation, $evText" },
@@ -531,7 +555,7 @@ fun GlassControlSection(
                 Text(
                     text = note,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (noteIsLive) SilvrColors.onLiveContainer else SilvrColors.onPhotoMatteVariant,
+                    color = if (noteIsLive) SilvrColors.live else SilvrColors.onPhotoMatteVariant,
                 )
             }
         }
@@ -539,219 +563,7 @@ fun GlassControlSection(
     }
 }
 
-// ---- Settings SG1: GlassScope cards + built-in Compose M3 ListItem & DropdownMenu ------------------
-
-/** Floating liquid-glass header bar for Settings, refracting scrolling cards as they pass beneath. */
-@Composable
-fun GlassSettingsTopBar(
-    title: String,
-    onBack: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(horizontal = Space.x4, vertical = Space.x3),
-        horizontalArrangement = Arrangement.spacedBy(Space.x3),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        GlassTopIconButton(
-            symbol = Symbol.ArrowBack,
-            description = "Back",
-            onClick = onBack,
-            neutralMatte = true,
-        )
-        Box(
-            modifier = Modifier
-                .height(SilvrSize.GlassHeaderHeight)
-                .adaptiveGlass(
-                    cornerRadius = SilvrGlass.CornerFull,
-                    tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaCrystalSheet),
-                    appearance = SilvrGlass.StillAppearance,
-                )
-                .padding(horizontal = Space.x4),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = SilvrColors.onPhotoMatte,
-                modifier = Modifier.semantics { heading() },
-            )
-        }
-    }
-}
-
-/** Refractive liquid-glass section container for Settings, grouping M3 [ListItem] rows. */
-@Composable
-fun GlassSettingsSection(
-    title: String,
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(Space.x2),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelLarge,
-            color = scheme.primary,
-            modifier = Modifier
-                .padding(horizontal = Space.x2)
-                .semantics { heading() },
-        )
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .adaptiveGlass(
-                    corners = GlassCorners(SilvrGlass.CornerCardLarge),
-                    tint = SilvrColors.photoMatteGlass.copy(alpha = SilvrGlass.TintAlphaGlassCard),
-                    appearance = SilvrGlass.SettingsCardAppearance,
-                ),
-            content = content,
-        )
-    }
-}
-
-/** Subtle glass hairline divider between M3 [ListItem] rows inside a [GlassSettingsSection]. */
-@Composable
-fun GlassListDivider() {
-    HorizontalDivider(
-        color = Color.White.copy(alpha = SilvrGlass.HairlineAlpha),
-        modifier = Modifier.padding(horizontal = Space.x4),
-    )
-}
-
-/**
- * Single-line Compose Material 3 [ListItem] inside a glass card with a trailing glass pill that
- * opens a built-in M3 [DropdownMenu] picker.
- */
-@Composable
-fun <T> GlassPickerListItem(
-    title: String,
-    options: List<T>,
-    selected: T,
-    label: (T) -> String,
-    onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier,
-    description: String? = null,
-    optionNote: ((T) -> String?)? = null,
-    leading: Symbol? = null,
-) {
-    val haptics = LocalHaptics.current
-    val scheme = MaterialTheme.colorScheme
-    var expanded by remember { mutableStateOf(false) }
-
-    Box(modifier = modifier.fillMaxWidth()) {
-        ListItem(
-            modifier = Modifier.clickable(onClickLabel = "Choose $title") {
-                haptics?.tick()
-                expanded = true
-            },
-            colors = ListItemDefaults.colors(
-                containerColor = Color.Transparent,
-                headlineColor = SilvrColors.onPhotoMatte,
-                supportingColor = SilvrColors.onPhotoMatteVariant,
-                leadingIconColor = SilvrColors.onPhotoMatteVariant,
-            ),
-            leadingContent = leading?.let {
-                {
-                    Icon(
-                        painterResource(it.res),
-                        contentDescription = null,
-                        modifier = Modifier.size(SilvrSize.IconSmall),
-                    )
-                }
-            },
-            supportingContent = description?.let {
-                { Text(it, style = MaterialTheme.typography.bodySmall) }
-            },
-            trailingContent = {
-                Box {
-                    Surface(
-                        shape = SilvrShape.Full,
-                        color = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassPill),
-                        border = BorderStroke(Space.StateStroke, Color.White.copy(alpha = SilvrGlass.HairlineAlpha)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = Space.x3, vertical = Space.x1),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Space.x1),
-                        ) {
-                            Text(
-                                text = label(selected),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = SilvrColors.onPhotoMatte,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "▾",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SilvrColors.onPhotoMatteVariant,
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = expanded,
-                        onDismissRequest = { expanded = false },
-                        shape = SilvrShape.LargeIncreased,
-                        containerColor = scheme.surfaceContainerHigh,
-                        border = BorderStroke(Space.Hairline, Color.White.copy(alpha = SilvrGlass.SpecularRimAlpha)),
-                        modifier = Modifier.widthIn(min = SilvrSize.GlassDropdownMinWidth),
-                    ) {
-                        options.forEach { option ->
-                            val isSelected = option == selected
-                            val note = optionNote?.invoke(option)
-                            DropdownMenuItem(
-                                text = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(Space.x1)) {
-                                        Text(
-                                            text = label(option),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = if (isSelected) scheme.primary else scheme.onSurface,
-                                        )
-                                        if (note != null) {
-                                            Text(
-                                                text = note,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = scheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                },
-                                trailingIcon = if (isSelected) {
-                                    {
-                                        Icon(
-                                            painterResource(Symbol.Check.res),
-                                            contentDescription = null,
-                                            tint = scheme.primary,
-                                            modifier = Modifier.size(SilvrSize.IconSmall),
-                                        )
-                                    }
-                                } else null,
-                                onClick = {
-                                    expanded = false
-                                    if (!isSelected) {
-                                        haptics?.selection()
-                                        onSelect(option)
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-            },
-        ) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-        }
-    }
-}
-
-/** Compose Material 3 [ListItem] with a built-in M3 [Switch] inside a glass card; whole row toggles. */
+/** Compose Material 3 [ListItem] with a built-in M3 [Switch] inside a [GlassFloatingSheet]; whole row toggles. */
 @Composable
 fun GlassSwitchListItem(
     title: String,
@@ -801,8 +613,8 @@ fun GlassSwitchListItem(
                         checkedThumbColor = scheme.onPrimary,
                         checkedTrackColor = scheme.primary,
                         uncheckedThumbColor = SilvrColors.onPhotoMatteVariant,
-                        uncheckedTrackColor = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassChip),
-                        uncheckedBorderColor = Color.White.copy(alpha = SilvrGlass.HairlineAlpha),
+                        uncheckedTrackColor = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.TintAlphaGlassChip),
+                        uncheckedBorderColor = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha),
                     ),
                 )
             },
@@ -814,83 +626,12 @@ fun GlassSwitchListItem(
         Surface(
             modifier = modifier.fillMaxWidth(),
             shape = SilvrShape.Large,
-            color = Color.White.copy(alpha = SilvrGlass.TintAlphaGlassChip),
-            border = BorderStroke(Space.StateStroke, Color.White.copy(alpha = SilvrGlass.HairlineAlpha)),
+            color = SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.TintAlphaGlassChip),
+            border = BorderStroke(Space.StateStroke, SilvrColors.onPhotoMatte.copy(alpha = SilvrGlass.HairlineAlpha)),
         ) {
             rowContent(Modifier)
         }
     } else {
         rowContent(modifier)
-    }
-}
-
-/** Compose Material 3 [ListItem] for navigation, info, or action rows inside a glass card. */
-@Composable
-fun GlassActionListItem(
-    title: String,
-    modifier: Modifier = Modifier,
-    description: String? = null,
-    value: String? = null,
-    valueColor: Color = MaterialTheme.colorScheme.primary,
-    leading: Symbol? = null,
-    onClick: (() -> Unit)? = null,
-    trailing: (@Composable () -> Unit)? = null,
-) {
-    val haptics = LocalHaptics.current
-    ListItem(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable {
-                        haptics?.tick()
-                        onClick()
-                    }
-                } else {
-                    Modifier
-                },
-            ),
-        colors = ListItemDefaults.colors(
-            containerColor = Color.Transparent,
-            headlineColor = SilvrColors.onPhotoMatte,
-            supportingColor = SilvrColors.onPhotoMatteVariant,
-            leadingIconColor = SilvrColors.onPhotoMatteVariant,
-        ),
-        leadingContent = leading?.let {
-            {
-                Icon(
-                    painterResource(it.res),
-                    contentDescription = null,
-                    modifier = Modifier.size(SilvrSize.IconSmall),
-                )
-            }
-        },
-        supportingContent = description?.let {
-            { Text(it, style = MaterialTheme.typography.bodySmall) }
-        },
-        trailingContent = when {
-            trailing != null -> trailing
-            value != null -> {
-                {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Space.x1),
-                    ) {
-                        Text(value, style = MaterialTheme.typography.labelLarge, color = valueColor, maxLines = 1)
-                        if (onClick != null) {
-                            Icon(
-                                painterResource(Symbol.ChevronForward.res),
-                                contentDescription = null,
-                                tint = SilvrColors.onPhotoMatteVariant,
-                                modifier = Modifier.size(SilvrSize.IconCheckSmall),
-                            )
-                        }
-                    }
-                }
-            }
-            else -> null
-        },
-    ) {
-        Text(title, style = MaterialTheme.typography.bodyLarge)
     }
 }

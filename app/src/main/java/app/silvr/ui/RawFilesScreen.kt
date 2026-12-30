@@ -30,12 +30,14 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -67,6 +69,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import app.silvr.capture.Roll
 import app.silvr.capture.orientFromExif
+import app.silvr.glass.adaptiveGlass
 import app.silvr.ui.expressive.ConnectedChoice
 import app.silvr.ui.expressive.HeroBadge
 import app.silvr.ui.expressive.SilvrCollapsingTopBar
@@ -218,13 +221,13 @@ internal fun RawFilesContent(
     val bytesShown = (if (selecting) chosen else shown).sumOf { it.rawBytes }
     val totalBytes = all.sumOf { it.rawBytes }
     val unsaved = chosen.count { it.developed == null }
-    val statusText = when {
+    val statusText: String? = when {
         message != null -> message
-        entries == null -> "Measuring…"
+        entries == null -> null
         selecting && chosen.isEmpty() -> "Tap RAW files to select them"
         selecting && unsaved > 0 -> "$unsaved never saved: purging loses them"
         selecting -> "Gallery photos stay after a purge"
-        else -> "Kept RAWs let you edit shots again"
+        else -> null
     }
     val statusWarn = selecting && unsaved > 0
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -241,22 +244,33 @@ internal fun RawFilesContent(
                 topBar = {
                     SilvrCollapsingTopBar(
                         title = if (selecting) "${chosen.size} selected" else "RAW archive",
-                        subtitle = if (entries == null) "Measuring…" else "$countShown ${if (selecting) "selected" else "DNG"} · ${formatBytes(bytesShown)}",
+                        subtitle = if (entries == null) {
+                            "Measuring…"
+                        } else {
+                            val unit = when {
+                                selecting -> "selected"
+                                countShown == 1 -> "RAW"
+                                else -> "RAWs"
+                            }
+                            "$countShown $unit · ${formatBytes(bytesShown)}"
+                        },
+                        tabularSubtitle = true,
                         onBack = onBack,
                         scrollBehavior = scrollBehavior,
                     ) {
-                        TextButton(
-                            onClick = onToggleSelecting,
-                            enabled = all.isNotEmpty(),
-                            shapes = ButtonDefaults.shapes(
-                                shape = SilvrShape.Full,
-                                pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
-                            ),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = SilvrSize.TouchTarget)
-                                .semantics { contentDescription = if (selecting) "Stop selecting" else "Select RAWs" },
-                        ) {
-                            Text(if (selecting) "Done" else "Select", style = MaterialTheme.typography.labelLarge)
+                        if (all.isNotEmpty()) {
+                            TextButton(
+                                onClick = onToggleSelecting,
+                                shapes = ButtonDefaults.shapes(
+                                    shape = SilvrShape.Full,
+                                    pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                                ),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = SilvrSize.TouchTarget)
+                                    .semantics { contentDescription = if (selecting) "Stop selecting" else "Select RAWs" },
+                            ) {
+                                Text(if (selecting) "Done" else "Select", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 },
@@ -266,40 +280,46 @@ internal fun RawFilesContent(
                         .fillMaxSize()
                         .padding(innerPadding),
                 ) {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Space.x4, vertical = Space.x2),
-                        verticalArrangement = Arrangement.spacedBy(Space.x2),
-                    ) {
-                        if (entries == null) {
-                            SilvrWavyLinearProgress()
-                        } else if (totalBytes > 0L) {
-                            val activeBytes = when {
-                                selecting -> bytesShown
-                                filter == RawFilter.All -> all.filter { now - it.takenAt > Roll.OLD_RAW_MS || it.developed == null }.sumOf { it.rawBytes }
-                                else -> bytesShown
+                    if (entries == null || all.isNotEmpty()) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Space.x4, vertical = Space.x2),
+                            verticalArrangement = Arrangement.spacedBy(Space.x2),
+                        ) {
+                            if (entries == null) {
+                                SilvrWavyLinearProgress()
+                            } else if (totalBytes > 0L) {
+                                val activeBytes = when {
+                                    selecting -> bytesShown
+                                    filter == RawFilter.All -> all.filter { now - it.takenAt > Roll.OLD_RAW_MS || it.developed == null }.sumOf { it.rawBytes }
+                                    else -> bytesShown
+                                }
+                                if (activeBytes > 0L) {
+                                    val activeShare = (activeBytes.toFloat() / totalBytes).coerceIn(0.08f, 1f)
+                                    SilvrWavyLinearProgress(
+                                        progress = { activeShare },
+                                        color = if (statusWarn) SilvrColors.live else scheme.primary,
+                                    )
+                                }
                             }
-                            if (activeBytes > 0L) {
-                                val activeShare = (activeBytes.toFloat() / totalBytes).coerceIn(0.08f, 1f)
-                                SilvrWavyLinearProgress(
-                                    progress = { activeShare },
-                                    color = if (statusWarn) SilvrColors.live else scheme.primary,
+                            if (all.isNotEmpty()) {
+                                ConnectedChoice(
+                                    options = RawFilter.entries,
+                                    selected = filter,
+                                    label = { it.label },
+                                    onSelect = onFilter,
+                                    description = "Show",
+                                )
+                            }
+                            if (statusText != null) {
+                                Text(
+                                    statusText,
+                                    color = if (statusWarn) SilvrColors.live else scheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
                                 )
                             }
                         }
-                        ConnectedChoice(
-                            options = RawFilter.entries,
-                            selected = filter,
-                            label = { it.label },
-                            onSelect = onFilter,
-                            description = "Show",
-                        )
-                        Text(
-                            statusText,
-                            color = if (statusWarn) SilvrColors.live else scheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
                     }
 
                     val fadeSpec = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.fastEffectsSpec()
@@ -317,21 +337,48 @@ internal fun RawFilesContent(
                             0 -> Unit
                             1 -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Column(
-                                    Modifier.padding(Space.x6),
+                                    Modifier
+                                        .widthIn(max = SilvrSize.AlertMaxWidth)
+                                        .padding(Space.x6),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(Space.x4),
+                                    verticalArrangement = Arrangement.spacedBy(Space.x3),
                                 ) {
-                                    HeroBadge(symbol = Symbol.Raw)
+                                    HeroBadge(
+                                        symbol = Symbol.Raw,
+                                        containerColor = scheme.surfaceContainerHigh,
+                                        contentColor = scheme.onSurfaceVariant,
+                                    )
                                     Text(
-                                        if (all.isEmpty()) {
-                                            "No RAWs kept. Shots keep their DNG here so you can develop them again; gallery photos are never touched."
-                                        } else {
-                                            "No RAWs match this filter."
+                                        if (all.isEmpty()) "No RAWs kept" else "No matching RAWs",
+                                        color = scheme.onSurface,
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.semantics { heading() },
+                                    )
+                                    Text(
+                                        when {
+                                            all.isEmpty() -> "RAW and HDR shots keep their DNG here so you can develop them again. Gallery photos are never touched."
+                                            filter == RawFilter.Old -> "None of your kept RAWs are over 30 days old."
+                                            else -> "None of your kept RAWs are merged HDR bursts."
                                         },
                                         color = scheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = MaterialTheme.typography.bodyMedium,
                                         textAlign = TextAlign.Center,
                                     )
+                                    if (all.isNotEmpty()) {
+                                        FilledTonalButton(
+                                            onClick = { onFilter(RawFilter.All) },
+                                            shapes = ButtonDefaults.shapes(
+                                                shape = SilvrShape.Full,
+                                                pressedShape = if (reducedMotion) SilvrShape.Full else SilvrShape.Medium,
+                                            ),
+                                            modifier = Modifier
+                                                .padding(top = Space.x1)
+                                                .defaultMinSize(minHeight = SilvrSize.TouchTarget),
+                                        ) {
+                                            Text("Show all RAWs", style = MaterialTheme.typography.labelLarge)
+                                        }
+                                    }
                                 }
                             }
                             else -> LazyVerticalGrid(
@@ -410,7 +457,7 @@ internal fun RawFilesContent(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .glass(
+                        .adaptiveGlass(
                             cornerRadius = SilvrGlass.CornerFull,
                             tint = scheme.surfaceContainerHigh.copy(alpha = SilvrGlass.TintAlphaPhoto),
                             appearance = SilvrGlass.ToolbarAppearance,
@@ -546,7 +593,9 @@ private fun RawTile(
 
 private fun loadThumbnail(context: Context, entry: Roll.RawEntry): ImageBitmap? {
     entry.developed?.let { uri ->
-        runCatching { return context.contentResolver.loadThumbnail(uri, Size(320, 320), null).asImageBitmap() }
+        runCatching { context.contentResolver.loadThumbnail(uri, Size(320, 320), null).asImageBitmap() }
+            .getOrNull()
+            ?.let { return it }
     }
     for (file in listOf(entry.shot.viewfinder, entry.shot.cameraJpeg)) {
         decodeSmall(file, applyExif = file == entry.shot.cameraJpeg)?.let { return it }
