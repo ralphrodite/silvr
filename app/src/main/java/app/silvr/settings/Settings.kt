@@ -49,6 +49,16 @@ enum class ShutterVoice(val label: String) {
     Android("Android"),
 }
 
+/**
+ * Controls how MaterialGlass renders optical chrome across live viewfinder/video and static screens.
+ * Defaults to [Full] so live liquid-glass refraction and blur are never reduced out of the box.
+ */
+enum class GlassEffectMode(val label: String) {
+    Full("Full"),
+    StillOnly("Still only"),
+    Reduced("Reduced"),
+}
+
 data class SilvrSettings(
     val stockId: String? = null,
     /** 3:2, a 35 mm frame's shape, unless chosen otherwise (4:3 is the phone sensor's). */
@@ -98,9 +108,12 @@ data class SilvrSettings(
     val videoSound: Boolean = true,
     /** Locked Kelvin white balance for video mode, or null for automatic (Lab) balance. */
     val videoWbKelvin: Int? = null,
-    /** Disables live liquid-glass refraction and blur in favour of high-contrast smoked surfaces. */
-    val reduceGlassEffects: Boolean = false,
-)
+    /** MaterialGlass rendering mode: [GlassEffectMode.Full] by default, with opt-in live-only or global reduction. */
+    val glassEffectMode: GlassEffectMode = GlassEffectMode.Full,
+) {
+    /** Convenience alias for global glass reduction ([GlassEffectMode.Reduced]). */
+    val reduceGlassEffects: Boolean get() = glassEffectMode == GlassEffectMode.Reduced
+}
 
 private val Context.store by preferencesDataStore("silvr")
 
@@ -146,6 +159,7 @@ class SettingsStore(private val context: Context) {
             val videoGate = stringPreferencesKey("video_gate")
             val videoSound = booleanPreferencesKey("video_sound")
             val videoWbKelvin = intPreferencesKey("video_wb_kelvin")
+            val glassEffectMode = stringPreferencesKey("glass_effect_mode")
             val reduceGlassEffects = booleanPreferencesKey("reduce_glass_effects")
             /** Set once settings are written after the default frame became 3:2. */
             val frameDefault32 = booleanPreferencesKey("frame_default_3_2")
@@ -184,7 +198,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.videoGate] = s.videoGate.name
             p[Keys.videoSound] = s.videoSound
             if (s.videoWbKelvin != null) p[Keys.videoWbKelvin] = s.videoWbKelvin else p.remove(Keys.videoWbKelvin)
-            p[Keys.reduceGlassEffects] = s.reduceGlassEffects
+            p[Keys.glassEffectMode] = s.glassEffectMode.name
+            p[Keys.reduceGlassEffects] = s.glassEffectMode == GlassEffectMode.Reduced
         }
 
         internal fun read(p: Preferences) = SilvrSettings(
@@ -223,7 +238,8 @@ class SettingsStore(private val context: Context) {
             videoGate = enumOr(p[Keys.videoGate], VideoGate.Super35),
             videoSound = p[Keys.videoSound] ?: true,
             videoWbKelvin = p[Keys.videoWbKelvin],
-            reduceGlassEffects = p[Keys.reduceGlassEffects] ?: false,
+            glassEffectMode = p[Keys.glassEffectMode]?.let { enumOr(it, GlassEffectMode.Full) }
+                ?: if (p[Keys.reduceGlassEffects] == true) GlassEffectMode.Reduced else GlassEffectMode.Full,
         )
 
         /**

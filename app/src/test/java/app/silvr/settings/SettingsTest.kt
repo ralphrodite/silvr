@@ -84,6 +84,7 @@ class SettingsTest {
         for (v in VideoGate.entries) assertEquals(v, roundTrip(SilvrSettings(videoGate = v)).videoGate)
         for (v in ShutterVoice.entries) assertEquals(v, roundTrip(SilvrSettings(shutterVoice = v)).shutterVoice)
         for (v in ShutterSpeed.entries) assertEquals(v, roundTrip(SilvrSettings(shutterSpeed = v)).shutterSpeed)
+        for (v in GlassEffectMode.entries) assertEquals(v, roundTrip(SilvrSettings(glassEffectMode = v)).glassEffectMode)
 
         val custom = SilvrSettings(
             stockId = "cinestill_800t",
@@ -111,6 +112,7 @@ class SettingsTest {
             haptics = false,
             exportColorSpace = ExportColorSpace.DisplayP3,
             stockAdvisor = false,
+            glassEffectMode = GlassEffectMode.StillOnly,
             videoStockId = "kodak_vision3_250d",
             videoFps = VideoFps.Fps30,
             videoAspect = VideoAspect.Scope239,
@@ -132,5 +134,31 @@ class SettingsTest {
             this[Keys.aspect] = Aspect.FourThree.name
         }
         assertEquals(Aspect.ThreeTwo, SettingsStore.read(preMigration).aspect)
+    }
+
+    @Test
+    fun glassEffectModeDefaultsToFullAndMigratesLegacyReduceToggle() {
+        val defaults = SilvrSettings()
+        assertEquals(GlassEffectMode.Full, defaults.glassEffectMode)
+        assertEquals(false, defaults.reduceGlassEffects)
+
+        val legacyReduced = mutablePreferencesOf().apply {
+            this[Keys.reduceGlassEffects] = true
+        }
+        val migrated = SettingsStore.read(legacyReduced)
+        assertEquals(GlassEffectMode.Reduced, migrated.glassEffectMode)
+        assertTrue(migrated.reduceGlassEffects)
+
+        val legacyUnreduced = mutablePreferencesOf().apply {
+            this[Keys.reduceGlassEffects] = false
+        }
+        assertEquals(GlassEffectMode.Full, SettingsStore.read(legacyUnreduced).glassEffectMode)
+
+        // Explicit glass_effect_mode takes precedence over legacy boolean key.
+        val explicitStillOnly = mutablePreferencesOf().apply {
+            this[Keys.reduceGlassEffects] = true
+            this[Keys.glassEffectMode] = GlassEffectMode.StillOnly.name
+        }
+        assertEquals(GlassEffectMode.StillOnly, SettingsStore.read(explicitStillOnly).glassEffectMode)
     }
 }

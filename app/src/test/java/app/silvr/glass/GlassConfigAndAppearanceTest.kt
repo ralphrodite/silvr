@@ -62,20 +62,75 @@ class GlassConfigAndAppearanceTest {
     }
 
     @Test
-    fun liveSurfaceGlassConfigDropsBackdropCaptureWhilePreservingAccessibility() {
-        val liquid = resolveGlassConfig(sdkInt = 36, thermalQuality = 1f, reducedMotion = true)
-        assertEquals(GlassRenderTier.LiquidShader, liquid.tier)
-        assertEquals(1f, liquid.blurScale, 0f)
+    fun liveSurfaceGlassConfigKeepsLiquidShaderByDefaultAndDropsWhenOptedIn() {
+        val defaultLiquid = resolveGlassConfig(sdkInt = 36, thermalQuality = 1f, reducedMotion = true)
+        assertEquals(GlassRenderTier.LiquidShader, defaultLiquid.tier)
+        assertEquals(1f, defaultLiquid.blurScale, 0f)
+        assertFalse(defaultLiquid.reduceLiveSurfaceGlass)
 
-        val live = liveSurfaceGlassConfig(liquid)
-        assertEquals(GlassRenderTier.SmokedTinted, live.tier)
-        assertEquals(0f, live.blurScale, 0f)
-        assertTrue(live.reducedMotion)
-        assertFalse(live.reduceTransparency)
+        // Default ("Full"): live surfaces keep full MaterialGlass optical refraction & blur.
+        val defaultLive = liveSurfaceGlassConfig(defaultLiquid)
+        assertEquals(GlassRenderTier.LiquidShader, defaultLive.tier)
+        assertEquals(1f, defaultLive.blurScale, 0f)
+        assertTrue(defaultLive.reducedMotion)
+        assertFalse(defaultLive.reduceTransparency)
 
+        // Opt-in ("Still only"): still screens keep LiquidShader, while live surfaces drop to SmokedTinted.
+        val stillOnly = resolveGlassConfig(
+            sdkInt = 36,
+            thermalQuality = 1f,
+            reducedMotion = true,
+            reduceLiveSurfaceGlass = true,
+        )
+        assertEquals(GlassRenderTier.LiquidShader, stillOnly.tier)
+        assertEquals(1f, stillOnly.blurScale, 0f)
+        assertTrue(stillOnly.reduceLiveSurfaceGlass)
+
+        val stillOnlyLive = liveSurfaceGlassConfig(stillOnly)
+        assertEquals(GlassRenderTier.SmokedTinted, stillOnlyLive.tier)
+        assertEquals(0f, stillOnlyLive.blurScale, 0f)
+        assertTrue(stillOnlyLive.reducedMotion)
+        assertFalse(stillOnlyLive.reduceTransparency)
+
+        // "Reduced": SmokedTinted everywhere with reduceTransparency preserved.
         val reduced = liveSurfaceGlassConfig(resolveGlassConfig(sdkInt = 36, reduceTransparency = true))
         assertEquals(GlassRenderTier.SmokedTinted, reduced.tier)
         assertTrue(reduced.reduceTransparency)
+    }
+
+    @Test
+    fun uniformBuffersDetectSteadyFramesAndGeometryChanges() {
+        val buffers = GlassUniformBuffers()
+        val node = GlassElementNode(
+            scope = GlassScopeImpl(),
+            corners = GlassCorners(12.dp),
+            tint = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.25f),
+            group = null,
+            scale = 1f,
+            appearance = null,
+            mergeRadius = 0.dp,
+        )
+        val memberA = GlassMember(
+            node = node,
+            topLeft = androidx.compose.ui.geometry.Offset(10f, 20f),
+            shrink = 1f,
+            bounds = GlassBounds(
+                center = androidx.compose.ui.geometry.Offset(50f, 40f),
+                halfSize = androidx.compose.ui.geometry.Size(40f, 20f),
+                cornerRadii = GlassCornerRadii(12f, 12f, 12f, 12f),
+                tint = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.25f),
+                mergeRadius = 0f,
+            ),
+        )
+        val origin = androidx.compose.ui.geometry.Offset(0f, 0f)
+
+        // First call populates buffers and reports changed.
+        assertTrue(buffers.update(listOf(memberA), groupMergePx = 0f, origin = origin))
+        // Identical steady frame reports unchanged so cached RenderEffect can be reused.
+        assertFalse(buffers.update(listOf(memberA), groupMergePx = 0f, origin = origin))
+        // Any uniform change (e.g. tint or origin shift) invalidates the cache.
+        assertTrue(buffers.update(listOf(memberA), groupMergePx = 0f, origin = androidx.compose.ui.geometry.Offset(1f, 0f)))
+        assertFalse(buffers.update(listOf(memberA), groupMergePx = 0f, origin = androidx.compose.ui.geometry.Offset(1f, 0f)))
     }
 
     @Test
