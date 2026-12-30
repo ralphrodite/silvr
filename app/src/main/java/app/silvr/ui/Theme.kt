@@ -247,6 +247,12 @@ object SilvrSize {
     val GlassToolbarExit = 112.dp
     val GlassTopClearance = 72.dp
     val GlassBottomClearance = 88.dp
+    val DragHandleWidth = 36.dp
+    val DragHandleHeight = 4.dp
+    val IconCheckSmall = 16.dp
+    val GlassHeaderHeight = 44.dp
+    val GlassSettingsTopOffset = 76.dp
+    val GlassDropdownMinWidth = 176.dp
 
     /** The exposure scale shown at the viewfinder's edge while dragging for exposure. */
     val ExposureScaleWidth = 24.dp
@@ -258,8 +264,10 @@ object SilvrSize {
 object SilvrGlass {
     val LiveBlur = 1.dp
     val StillBlur = 2.dp
+    val SheetBlur = 4.dp
     val CornerFull = 48.dp
     val CornerPanel = 28.dp
+    val CornerCardLarge = 24.dp
     val CornerCard = 16.dp
     val CornerChip = 12.dp
     val CornerSmall = 8.dp
@@ -267,7 +275,16 @@ object SilvrGlass {
     const val TintAlphaPhoto = 0.72f
     const val TintAlphaPanel = 0.80f
     const val TintAlphaActive = 0.86f
+    const val TintAlphaCrystalSheet = 0.50f
+    const val TintAlphaGlassCard = 0.56f
+    const val TintAlphaGlassChip = 0.06f
+    const val TintAlphaGlassActive = 0.22f
+    const val TintAlphaGlassPill = 0.10f
     const val SpecularRimAlpha = 0.16f
+    const val HairlineAlpha = 0.14f
+    const val ActiveRimAlpha = 0.34f
+    const val DragHandleAlpha = 0.36f
+    const val SheetScrimAlpha = 0.24f
 
     /** Crisp 1 dp blur over live TextureView camera viewfinder & video playback. */
     val LiveAppearance = GlassAppearance(blurRadius = LiveBlur).sizedFor(SilvrSize.ButtonHeightSmall)
@@ -283,6 +300,20 @@ object SilvrGlass {
 
     /** Sized for floating darkroom editor panels over the neutral photo matte. */
     val PanelAppearance = GlassAppearance(blurRadius = StillBlur).sizedFor(SilvrSize.TopBar)
+
+    /** Frosted liquid-glass appearance for floating Camera/Video controls over the live viewfinder. */
+    val SheetAppearance = GlassAppearance(
+        blurRadius = SheetBlur,
+        strength = 24f,
+        aberration = 5f,
+    ).sizedFor(SilvrSize.TopBar)
+
+    /** Optical liquid-glass card appearance for Settings sections. */
+    val SettingsCardAppearance = GlassAppearance(
+        blurRadius = StillBlur,
+        strength = 22f,
+        aberration = 4f,
+    ).sizedFor(SilvrSize.TopBar)
 }
 
 /** The Material 3 Expressive corner scale on Silvr's 4 dp grid. */
@@ -292,6 +323,7 @@ object SilvrShape {
     val Medium = RoundedCornerShape(12.dp)
     val Large = RoundedCornerShape(16.dp)
     val LargeIncreased = RoundedCornerShape(20.dp)
+    val CardLarge = RoundedCornerShape(24.dp)
     val ExtraLarge = RoundedCornerShape(28.dp)
     val ExtraLargeIncreased = RoundedCornerShape(32.dp)
     val ExtraExtraLarge = RoundedCornerShape(48.dp)
