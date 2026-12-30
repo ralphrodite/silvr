@@ -38,24 +38,29 @@ data class GlassConfig(
     val blurScale: Float = 1f,
     val reducedMotion: Boolean = false,
     val reduceTransparency: Boolean = false,
+    /** When true, live 30–60 fps viewfinder and video surfaces use zero-backdrop [GlassRenderTier.SmokedTinted]. */
+    val reduceLiveSurfaceGlass: Boolean = false,
 )
 
 /**
  * Resolves the appropriate [GlassConfig] for [sdkInt], Silvr's thermal [thermalQuality]
- * (`Services.quality`, `0.65f..1f`), and accessibility flags. Pure so it can be unit-tested on JVM.
+ * (`Services.quality`, `0.65f..1f`), and user/accessibility flags. Pure so it can be unit-tested on JVM.
  */
 fun resolveGlassConfig(
     sdkInt: Int = Build.VERSION.SDK_INT,
     thermalQuality: Float = 1f,
     reduceTransparency: Boolean = false,
     reducedMotion: Boolean = false,
+    reduceLiveSurfaceGlass: Boolean = false,
 ): GlassConfig {
+    val dropLiveBackdrop = reduceTransparency || reduceLiveSurfaceGlass
     if (reduceTransparency || thermalQuality < 0.75f || sdkInt < Build.VERSION_CODES.S) {
         return GlassConfig(
             tier = GlassRenderTier.SmokedTinted,
             blurScale = 0f,
             reducedMotion = reducedMotion,
             reduceTransparency = reduceTransparency,
+            reduceLiveSurfaceGlass = dropLiveBackdrop,
         )
     }
     if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
@@ -65,6 +70,7 @@ fun resolveGlassConfig(
             blurScale = blurScale,
             reducedMotion = reducedMotion,
             reduceTransparency = false,
+            reduceLiveSurfaceGlass = dropLiveBackdrop,
         )
     }
     // API 31-32: FrostedBlur when cool, dropping cleanly to zero-backdrop SmokedTinted when warm.
@@ -74,6 +80,7 @@ fun resolveGlassConfig(
             blurScale = 0f,
             reducedMotion = reducedMotion,
             reduceTransparency = false,
+            reduceLiveSurfaceGlass = dropLiveBackdrop,
         )
     } else {
         GlassConfig(
@@ -81,18 +88,19 @@ fun resolveGlassConfig(
             blurScale = 1f,
             reducedMotion = reducedMotion,
             reduceTransparency = false,
+            reduceLiveSurfaceGlass = dropLiveBackdrop,
         )
     }
 }
 
 /**
- * Returns a zero-backdrop [GlassConfig] for screens hosting a live 30–60 fps camera or video
- * `TextureView`. Skips per-frame offscreen `GraphicsLayer` capture and AGSL blur/refraction
- * passes over the continuously invalidating live surface while preserving smoked translucent
- * styling, specular hairline rims, press squish physics, and accessibility flags.
+ * Resolves the [GlassConfig] for screens hosting a live 30–60 fps camera or video `TextureView`.
+ * Preserves full glass by default ([GlassConfig.reduceLiveSurfaceGlass] == false) and switches to
+ * zero-backdrop [GlassRenderTier.SmokedTinted] only when the user opts into live-surface glass
+ * reduction in Settings (or global Reduce glass effects).
  */
 fun liveSurfaceGlassConfig(base: GlassConfig): GlassConfig =
-    base.copy(tier = GlassRenderTier.SmokedTinted, blurScale = 0f)
+    if (base.reduceLiveSurfaceGlass) base.copy(tier = GlassRenderTier.SmokedTinted, blurScale = 0f) else base
 
 /** Ambient glass configuration supplied by `SilvrTheme` / `MainActivity`. */
 val LocalGlassConfig = compositionLocalOf { resolveGlassConfig() }

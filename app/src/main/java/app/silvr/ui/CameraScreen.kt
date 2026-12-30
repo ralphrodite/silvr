@@ -1287,9 +1287,8 @@ fun CameraScreen(
 
     // Outer Box hosts the live GlassScope AND the fullscreen StyleSheet sibling so All Films
     // cleanly covers all lifted CameraScreen glass HUD chrome.
-    // The camera screen hosts a 30–60 fps live TextureView viewfinder; keep GlassScope on the
-    // zero-backdrop SmokedTinted tier so every camera frame renders straight to the compositor
-    // without full-screen GraphicsLayer copies or per-frame AGSL blur/refraction passes.
+    // Preserves full LiquidShader glass by default; switches to zero-backdrop smoked glass only
+    // when the user selects "Still only" or "Reduced" in Settings -> Viewfinder -> Glass effects.
     val baseGlassConfig = app.silvr.glass.LocalGlassConfig.current
     val cameraGlassConfig = remember(baseGlassConfig) {
         app.silvr.glass.liveSurfaceGlassConfig(baseGlassConfig)

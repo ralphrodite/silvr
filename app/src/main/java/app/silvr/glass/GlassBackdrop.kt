@@ -5,11 +5,10 @@
  */
 package app.silvr.glass
 
-import android.graphics.RenderEffect
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.GraphicsContext
-import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.translate
@@ -25,7 +24,7 @@ internal interface GlassBackdrop {
 
     interface Surface {
         @RequiresApi(Build.VERSION_CODES.S)
-        fun DrawScope.draw(bounds: IntRect, effect: RenderEffect)
+        fun DrawScope.draw(bounds: IntRect, effect: ComposeRenderEffect)
 
         fun release()
     }
@@ -48,13 +47,15 @@ private class CapturedGlassBackdrop(
         private val layer = graphicsContext.createGraphicsLayer()
 
         @RequiresApi(Build.VERSION_CODES.S)
-        override fun DrawScope.draw(bounds: IntRect, effect: RenderEffect) {
+        override fun DrawScope.draw(bounds: IntRect, effect: ComposeRenderEffect) {
             val left = bounds.left.toFloat()
             val top = bounds.top.toFloat()
             layer.record(size = bounds.size) {
                 translate(-left, -top) { drawLayer(contentLayer) }
             }
-            layer.renderEffect = effect.asComposeRenderEffect()
+            if (layer.renderEffect !== effect) {
+                layer.renderEffect = effect
+            }
             translate(left, top) { drawLayer(layer) }
         }
 

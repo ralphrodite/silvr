@@ -289,13 +289,26 @@ internal fun SettingsContent(
                         description = "Thirds lines and a level line over the viewfinder.",
                         leading = Symbol.GridOn,
                     )
-                    else -> SwitchRow(
-                        title = "Reduce glass effects",
-                        checked = settings.reduceGlassEffects,
-                        onCheckedChange = { v -> onChange { it.copy(reduceGlassEffects = v) } },
-                        shape = shape,
-                        description = "Uses high-contrast smoked surfaces instead of live refraction and blur.",
-                    )
+                    else -> ChoiceListRow(
+                        "Glass effects",
+                        shape,
+                        description = when (settings.glassEffectMode) {
+                            app.silvr.settings.GlassEffectMode.Full ->
+                                "Live liquid-glass refraction and blur across the viewfinder and darkroom."
+                            app.silvr.settings.GlassEffectMode.StillOnly ->
+                                "Smoked glass over the live viewfinder and video playback for smoother preview and lower heat; full glass on still screens."
+                            app.silvr.settings.GlassEffectMode.Reduced ->
+                                "High-contrast smoked surfaces everywhere instead of live refraction and blur."
+                        },
+                    ) {
+                        ConnectedChoice(
+                            options = app.silvr.settings.GlassEffectMode.entries,
+                            selected = settings.glassEffectMode,
+                            label = { it.label },
+                            onSelect = { m -> onChange { it.copy(glassEffectMode = m) } },
+                            description = "Glass effects",
+                        )
+                    }
                 }
             }
 

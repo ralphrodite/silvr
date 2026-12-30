@@ -1,9 +1,8 @@
 # Vendored negs
 
 - Source: https://github.com/noahhaasis/negs
-- Commit: `v0.22.1` (`f822008f`, 2026-12-22). Every negs release is marked prerelease. Merged into
-  Silvr's copy on 2026-12-23; the copy before it was `7127deb6` (0.21.0 plus `3badf8d` and
-  `25376c97`, merged 2026-12-01).
+- Commit: `v0.23.0` (`c88aeba3`, 2026-12-26). Every negs release is marked prerelease. Merged into
+  Silvr's copy on 2026-12-30; the copy before it was `v0.22.1` (`f822008f`, merged 2026-12-23).
 - License: GPL-3.0-only (`LICENSE`); profiles and tables CC BY-SA 4.0 (`data/*_LICENSE.txt`,
   `data/CHANGELOG.txt`); bundled scanner tables (`data/scanners/`) and darktable highlight
   reconstruction (`crates/spektrafilm-io/src/highlights.rs`) GPL-3.0.

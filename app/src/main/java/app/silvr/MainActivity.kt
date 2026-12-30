@@ -391,7 +391,7 @@ private fun App(s: Services) {
     SilvrTheme(
         filmTheme = activeFilmTheme,
         thermalQuality = thermalQuality,
-        reduceGlassEffects = settings.reduceGlassEffects,
+        glassEffectMode = settings.glassEffectMode,
     ) {
         val spatialFloat = if (reducedMotion) snap<Float>() else MaterialTheme.motionScheme.defaultSpatialSpec()
         val spatialOffset = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.defaultSpatialSpec()

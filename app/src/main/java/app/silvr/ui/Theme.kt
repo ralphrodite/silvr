@@ -506,18 +506,19 @@ private fun animateSilvrColorScheme(target: ColorScheme, reducedMotion: Boolean)
 fun SilvrTheme(
     filmTheme: FilmTheme = FilmPalette.Default,
     thermalQuality: Float = 1f,
-    reduceGlassEffects: Boolean = false,
+    glassEffectMode: app.silvr.settings.GlassEffectMode = app.silvr.settings.GlassEffectMode.Full,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHaptics.current
     val reducedMotion = rememberSystemReducedMotion()
-    val glassConfig = remember(thermalQuality, reduceGlassEffects, reducedMotion) {
+    val glassConfig = remember(thermalQuality, glassEffectMode, reducedMotion) {
         resolveGlassConfig(
             thermalQuality = thermalQuality,
-            reduceTransparency = reduceGlassEffects,
+            reduceTransparency = glassEffectMode == app.silvr.settings.GlassEffectMode.Reduced,
             reducedMotion = reducedMotion,
+            reduceLiveSurfaceGlass = glassEffectMode == app.silvr.settings.GlassEffectMode.StillOnly,
         )
     }
     val glassHaptics = remember(haptics) {

@@ -18,6 +18,8 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RenderEffect as ComposeRenderEffect
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -88,7 +90,7 @@ internal class GlassScopeNode(
     private val shapePathScratch = Path()
     private var cachedStrokePx = Float.NaN
     private var cachedHairline = Stroke(width = 1f)
-    private val cachedBlurEffects = mutableMapOf<Float, Any>()
+    private val cachedBlurEffects = mutableMapOf<Float, ComposeRenderEffect>()
 
     override fun onAttach() {
         scope.root = this
@@ -407,11 +409,17 @@ private fun GlassElementNode.memberIn(root: LayoutCoordinates, density: Density)
 /** Isolated API 31+ helper so ART never resolves `RenderEffect` while verifying `GlassScopeNode` on API 29-30. */
 @RequiresApi(Build.VERSION_CODES.S)
 private object GlassApi31 {
-    fun createBlur(blurPx: Float): Any = glassBlurRenderEffect(blurPx)
+    fun createBlur(blurPx: Float): ComposeRenderEffect =
+        glassBlurRenderEffect(blurPx).asComposeRenderEffect()
 
-    fun drawBlurred(drawScope: DrawScope, surface: GlassBackdrop.Surface, bounds: IntRect, effect: Any) {
+    fun drawBlurred(
+        drawScope: DrawScope,
+        surface: GlassBackdrop.Surface,
+        bounds: IntRect,
+        effect: ComposeRenderEffect,
+    ) {
         with(surface) {
-            drawScope.draw(bounds, effect as RenderEffect)
+            drawScope.draw(bounds, effect)
         }
     }
 }
@@ -427,6 +435,11 @@ private object GlassApi33 {
 private class GlassShaderBatchRenderer(private val surface: GlassBackdrop.Surface) : GlassTierRenderer {
     private val shader = RuntimeShader(GlassShaderSource)
     private val buffers = GlassUniformBuffers()
+    private var cachedAppearance: GlassAppearance? = null
+    private var cachedDensity = Float.NaN
+    private var cachedBlurRadiusPx = Float.NaN
+    private var cachedBlurEffect: RenderEffect? = null
+    private var cachedComposeEffect: ComposeRenderEffect? = null
 
     override fun DrawScope.draw(
         batch: GlassBatch,
@@ -464,15 +477,38 @@ private class GlassShaderBatchRenderer(private val surface: GlassBackdrop.Surfac
         val bounds = IntRect(left, top, right, bottom)
         if (bounds.isEmpty) return
 
-        shader.setGlassAppearanceUniforms(this, appearance)
-        shader.setGlassGeometryUniforms(
+        val appearanceChanged = appearance != cachedAppearance || density != cachedDensity
+        if (appearanceChanged) {
+            shader.setGlassAppearanceUniforms(this, appearance)
+            cachedAppearance = appearance
+            cachedDensity = density
+        }
+        val geometryChanged = buffers.update(
             members = members,
             groupMergePx = groupMergePx,
             origin = Offset(bounds.left.toFloat(), bounds.top.toFloat()),
-            buffers = buffers,
         )
-        with(surface) { draw(bounds, glassShaderRenderEffect(shader, blurRadiusPx)) }
+        if (geometryChanged) {
+            shader.uploadGlassGeometryUniforms(buffers)
+        }
+        val blurChanged = blurRadiusPx != cachedBlurRadiusPx
+        if (blurChanged) {
+            cachedBlurRadiusPx = blurRadiusPx
+            cachedBlurEffect = if (blurRadiusPx > 0f) glassBlurRenderEffect(blurRadiusPx) else null
+        }
+        val effect = if (cachedComposeEffect != null && !appearanceChanged && !geometryChanged && !blurChanged) {
+            cachedComposeEffect!!
+        } else {
+            glassShaderRenderEffect(shader, cachedBlurEffect).asComposeRenderEffect().also {
+                cachedComposeEffect = it
+            }
+        }
+        with(surface) { draw(bounds, effect) }
     }
 
-    override fun release() = surface.release()
+    override fun release() {
+        cachedComposeEffect = null
+        cachedBlurEffect = null
+        surface.release()
+    }
 }

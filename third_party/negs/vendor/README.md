@@ -4,8 +4,8 @@
 
 [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1, see `rawler/LICENSE`)
 from crates.io, patched in through `[patch.crates-io]` in the workspace
-`Cargo.toml` and in `windows/Cargo.toml` (the Windows app's own workspace
-builds `spektrafilm-io` too). Six changes:
+`Cargo.toml`, `app/Cargo.toml` and `crates/negs-app/Cargo.toml` (the app's
+own workspaces build `spektrafilm-io` too). Seven changes:
 
 - `std::time::Instant` is `web_time::Instant` in
   `imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/{bilinear,markesteijn}.rs`,
@@ -46,6 +46,16 @@ builds `spektrafilm-io` too). Six changes:
   by it (AsShotNeutral 1, 1, 1), and `spektrafilm-io`'s Daylight, Tungsten
   and Custom white balance need it to work out the camera's neutral (issue
   #31). As shot is unchanged.
+
+- `decode_strips` (`decoders/mod.rs`) treats a single strip as covering the
+  whole image even when `RowsPerStrip` is smaller (Xiaomi 17T DNG preview
+  SubIFDs write `RowsPerStrip = 1` with one strip, which previously panicked
+  across Rayon workers in `strips[strip]`; issue #62) and returns an error
+  rather than panicking when there are too few strips (`strip_data` also
+  rejects empty `StripOffsets`, and `JpegDecompressor`/`LJpegDecompressor`
+  reject short or too-narrow streams instead of leaving black/sheared rows).
+  `dynamic_image_from_ifd` decodes single-strip 8-bit lossy JPEG previews
+  directly without widening to `u16` and copying back.
 
 Tests, benches and `data/testdata` are left out. Remove this directory and
 the patches once upstream rawler takes these changes.
@@ -88,7 +98,15 @@ on Linux. One change: `src/sys/mod.rs` uses `ENODATA` on Linux and Android.
 `resources`, `tests`, the licence and README. Left out: `examples` (4.7 MB of
 sample code and images) and their `[[example]]` entries in `Cargo.toml`.
 
-Five changes, each marked `Negs:`.
+Six changes, each marked `Negs:`.
+
+In `src/platform/mac/{metal_renderer.rs,shaders.metal,text_system.rs}`: tag
+the `CAMetalLayer` with `kCGColorSpaceDisplayP3` after `set_pixel_format`
+(which otherwise implicitly sets `kCGColorSpaceSRGB` and caused macOS to
+convert Negs' colour-managed canvas a second time while clipping wide-gamut
+previews to sRGB), convert GPUI's sRGB UI colours (`hsla_to_rgba` and Oklab
+gradients) into Display P3 in the Metal shader so chrome stays accurate, and
+rasterise colour emoji into Display P3.
 
 In `src/platform/linux/wayland/window.rs`: a
 Wayland window goes back to its floating size when the compositor un-tiles

@@ -167,11 +167,102 @@ internal val GlassShaderSource = """
 
 /** Pre-allocated uniform arrays reused across frames to avoid 60fps heap churn. */
 internal class GlassUniformBuffers {
+    var count: Int = -1
+        private set
     val centers = FloatArray(MAX_GLASS_SHAPES * 2)
     val halfSizes = FloatArray(MAX_GLASS_SHAPES * 2)
     val radii = FloatArray(MAX_GLASS_SHAPES * 4)
     val tints = FloatArray(MAX_GLASS_SHAPES * 4)
     val merges = FloatArray(MAX_GLASS_SHAPES)
+
+    /**
+     * Populates the uniform arrays in place and returns `true` only when at least one active
+     * shape uniform or the shape count changed since the previous call.
+     */
+    fun update(
+        members: List<GlassMember>,
+        groupMergePx: Float,
+        origin: Offset,
+    ): Boolean {
+        val newCount = minOf(members.size, MAX_GLASS_SHAPES)
+        var changed = newCount != count
+        count = newCount
+        for (i in 0 until newCount) {
+            val b = members[i].bounds
+            val merge = maxOf(b.mergeRadius, groupMergePx)
+            if (merges[i] != merge) {
+                merges[i] = merge
+                changed = true
+            }
+
+            val cx = b.center.x - origin.x
+            val cy = b.center.y - origin.y
+            val i2 = i * 2
+            if (centers[i2] != cx) {
+                centers[i2] = cx
+                changed = true
+            }
+            if (centers[i2 + 1] != cy) {
+                centers[i2 + 1] = cy
+                changed = true
+            }
+
+            val hw = b.halfSize.width
+            val hh = b.halfSize.height
+            if (halfSizes[i2] != hw) {
+                halfSizes[i2] = hw
+                changed = true
+            }
+            if (halfSizes[i2 + 1] != hh) {
+                halfSizes[i2 + 1] = hh
+                changed = true
+            }
+
+            val i4 = i * 4
+            val tl = b.cornerRadii.topLeft
+            val tr = b.cornerRadii.topRight
+            val br = b.cornerRadii.bottomRight
+            val bl = b.cornerRadii.bottomLeft
+            if (radii[i4] != tl) {
+                radii[i4] = tl
+                changed = true
+            }
+            if (radii[i4 + 1] != tr) {
+                radii[i4 + 1] = tr
+                changed = true
+            }
+            if (radii[i4 + 2] != br) {
+                radii[i4 + 2] = br
+                changed = true
+            }
+            if (radii[i4 + 3] != bl) {
+                radii[i4 + 3] = bl
+                changed = true
+            }
+
+            val r = b.tint.red
+            val g = b.tint.green
+            val blColor = b.tint.blue
+            val a = b.tint.alpha
+            if (tints[i4] != r) {
+                tints[i4] = r
+                changed = true
+            }
+            if (tints[i4 + 1] != g) {
+                tints[i4 + 1] = g
+                changed = true
+            }
+            if (tints[i4 + 2] != blColor) {
+                tints[i4 + 2] = blColor
+                changed = true
+            }
+            if (tints[i4 + 3] != a) {
+                tints[i4 + 3] = a
+                changed = true
+            }
+        }
+        return changed
+    }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
@@ -193,40 +284,13 @@ internal fun RuntimeShader.setGlassAppearanceUniforms(
 private val LIGHT_ANGLE_RAD = Math.toRadians(45.0).toFloat()
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-internal fun RuntimeShader.setGlassGeometryUniforms(
-    members: List<GlassMember>,
-    groupMergePx: Float,
-    origin: Offset,
-    buffers: GlassUniformBuffers,
-) {
-    val count = minOf(members.size, MAX_GLASS_SHAPES)
-    val centers = buffers.centers
-    val halfSizes = buffers.halfSizes
-    val radii = buffers.radii
-    val tints = buffers.tints
-    val merges = buffers.merges
-    for (i in 0 until count) {
-        val b = members[i].bounds
-        merges[i] = maxOf(b.mergeRadius, groupMergePx)
-        centers[i * 2] = b.center.x - origin.x
-        centers[i * 2 + 1] = b.center.y - origin.y
-        halfSizes[i * 2] = b.halfSize.width
-        halfSizes[i * 2 + 1] = b.halfSize.height
-        radii[i * 4] = b.cornerRadii.topLeft
-        radii[i * 4 + 1] = b.cornerRadii.topRight
-        radii[i * 4 + 2] = b.cornerRadii.bottomRight
-        radii[i * 4 + 3] = b.cornerRadii.bottomLeft
-        tints[i * 4] = b.tint.red
-        tints[i * 4 + 1] = b.tint.green
-        tints[i * 4 + 2] = b.tint.blue
-        tints[i * 4 + 3] = b.tint.alpha
-    }
-    setIntUniform("count", count)
-    setFloatUniform("centers", centers)
-    setFloatUniform("halfSizes", halfSizes)
-    setFloatUniform("cornerRadii", radii)
-    setFloatUniform("tints", tints)
-    setFloatUniform("mergeRadii", merges)
+internal fun RuntimeShader.uploadGlassGeometryUniforms(buffers: GlassUniformBuffers) {
+    setIntUniform("count", buffers.count.coerceAtLeast(0))
+    setFloatUniform("centers", buffers.centers)
+    setFloatUniform("halfSizes", buffers.halfSizes)
+    setFloatUniform("cornerRadii", buffers.radii)
+    setFloatUniform("tints", buffers.tints)
+    setFloatUniform("mergeRadii", buffers.merges)
 }
 
 internal fun glassSampleReach(
@@ -236,13 +300,12 @@ internal fun glassSampleReach(
 ): Float = mergeRadiusPx + appearance.strength + appearance.aberration + blurRadiusPx
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-internal fun glassShaderRenderEffect(shader: RuntimeShader, blurRadiusPx: Float): RenderEffect {
+internal fun glassShaderRenderEffect(
+    shader: RuntimeShader,
+    blurEffect: RenderEffect?,
+): RenderEffect {
     val refraction = RenderEffect.createRuntimeShaderEffect(shader, "background")
-    if (blurRadiusPx <= 0f) return refraction
-    return RenderEffect.createChainEffect(
-        refraction,
-        RenderEffect.createBlurEffect(blurRadiusPx, blurRadiusPx, Shader.TileMode.CLAMP),
-    )
+    return if (blurEffect == null) refraction else RenderEffect.createChainEffect(refraction, blurEffect)
 }
 
 @RequiresApi(Build.VERSION_CODES.S)
