@@ -209,4 +209,55 @@ class ExifOrientTest {
         // Second entry starts at ifd0 + 2 + 12; its SHORT value is at +8.
         return buf.getShort(ifd0 + 2 + 12 + 8).toInt() and 0xFFFF
     }
+
+    @Test
+    fun readDngColorSupportsSingleIlluminantAndComposesCameraCalibration() {
+        val cm1 = floatArrayOf(
+            0.95f, -0.25f, -0.10f,
+            -0.45f, 1.30f, 0.15f,
+            -0.05f, 0.20f, 0.60f,
+        )
+        val camCal1 = floatArrayOf(
+            0.85f, 0f, 0f,
+            0f, 1.00f, 0f,
+            0f, 0f, 1.20f,
+        )
+        val wp3200 = app.silvr.film.LabWhiteBalance.whitepoint(3200.0)
+        val composed = app.silvr.film.CameraColor.multiply(camCal1, cm1)
+        val rawN = FloatArray(3) { r ->
+            (composed[3 * r] * wp3200[0] + composed[3 * r + 1] * wp3200[1] + composed[3 * r + 2] * wp3200[2]).toFloat()
+        }
+        val neutral = floatArrayOf(rawN[0] / rawN[1], 1f, rawN[2] / rawN[1])
+
+        // 4 entries in IFD0: ColorMatrix1 (9 SRATIONAL), CameraCalibration1 (9 SRATIONAL),
+        // AsShotNeutral (3 RATIONAL), CalibrationIlluminant1 (SHORT = 21 = D65).
+        val headerAndIfd = 8 + 2 + 4 * 12
+        val cm1Off = headerAndIfd
+        val cal1Off = cm1Off + 9 * 8
+        val neutOff = cal1Off + 9 * 8
+        val total = neutOff + 3 * 8
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        putTiffHeader(buf, ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(4)
+        buf.putShort(0xC621.toShort()).putShort(10).putInt(9).putInt(cm1Off)
+        buf.putShort(0xC623.toShort()).putShort(10).putInt(9).putInt(cal1Off)
+        buf.putShort(0xC628.toShort()).putShort(5).putInt(3).putInt(neutOff)
+        buf.putShort(0xC65A.toShort()).putShort(3).putInt(1).putShort(21).putShort(0)
+
+        fun putScaled(arr: FloatArray) {
+            for (v in arr) {
+                buf.putInt(Math.round(v * 10000f))
+                buf.putInt(10000)
+            }
+        }
+        putScaled(cm1)
+        putScaled(camCal1)
+        putScaled(neutral)
+
+        val file = temp.newFile("single_illum_front.dng").apply { writeBytes(buf.array()) }
+        val color = readDngColor(file)
+        assertTrue("Single-illuminant DNG must yield DngColor", color != null)
+        val sceneK = app.silvr.film.LabWhiteBalance.sceneKelvin(color!!)
+        assertTrue("Composed CameraCalibration1 must recover ~3200 K, got $sceneK", sceneK != null && kotlin.math.abs(sceneK - 3200f) <= 60f)
+    }
 }

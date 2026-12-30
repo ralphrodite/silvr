@@ -1640,9 +1640,10 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 )
             }
             if (bracketing) return
-            resultField(result, physResult, CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
-                updateViewfinderColor(it, resultField(result, physResult, CaptureResult.SENSOR_NEUTRAL_COLOR_POINT))
-            }
+            val ccmTransform = resultField(result, physResult, CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            val neutralPoint = resultField(result, physResult, CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+            val colorGains = resultField(result, physResult, CaptureResult.COLOR_CORRECTION_GAINS)
+            updateViewfinderColor(ccmTransform, neutralPoint, colorGains)
             val expNs = resultField(result, physResult, CaptureResult.SENSOR_EXPOSURE_TIME)?.also { meteredExposureNs = it } ?: meteredExposureNs
             val iso = resultField(result, physResult, CaptureResult.SENSOR_SENSITIVITY)?.also { meteredIso = it } ?: meteredIso
             val nowMs = SystemClock.elapsedRealtime()
@@ -1652,13 +1653,12 @@ class CameraController(private val context: Context, private val renderer: Viewf
                 val focusD = resultField(result, physResult, CaptureResult.LENS_FOCUS_DISTANCE)
                 val lockedWb = wbKelvin != null
                 val est = if (!lockedWb) {
-                    val gains = resultField(result, physResult, CaptureResult.COLOR_CORRECTION_GAINS)
                     val cal = calibration
-                    if (gains != null && cal != null) {
+                    if (colorGains != null && cal != null) {
                         cal.estimateKelvinAndTint(
-                            gains.red,
-                            (gains.greenEven + gains.greenOdd) * 0.5f,
-                            gains.blue,
+                            colorGains.red,
+                            (colorGains.greenEven + colorGains.greenOdd) * 0.5f,
+                            colorGains.blue,
                         )
                     } else null
                 } else null
@@ -2358,27 +2358,54 @@ class CameraController(private val context: Context, private val renderer: Viewf
     }
 
     /**
-     * Undoes the phone's colour matrix for this frame and applies the RAW's, when it changes,
-     * then Lab white balance's cast from the camera's grey ([neutral], what the DNG records as
-     * `AsShotNeutral`), the same one the develop puts back.
+     * Undoes the phone's colour matrix for this frame and applies the RAW's scene-adapted matrix
+     * when it changes, then applies Lab white balance's cast from the camera's grey ([neutral],
+     * falling back to [gains] when a HAL omits or stubs `SENSOR_NEUTRAL_COLOR_POINT`). Still runs
+     * when a HAL omits `COLOR_CORRECTION_TRANSFORM` so Lab cast is never skipped on front cameras.
      */
-    private fun updateViewfinderColor(t: ColorSpaceTransform, neutral: Array<Rational>?) {
-        val rgb = rgbFromCamera ?: return
+    private fun updateViewfinderColor(
+        t: ColorSpaceTransform?,
+        neutral: Array<Rational>?,
+        gains: RggbChannelVector?,
+    ) {
+        val hasCcm = t != null
         val ccm = colorMemo.ccmScratch
-        for (i in 0 until 9) ccm[i] = t.getElement(i % 3, i / 3).toFloat()
-        val hasNeutral = if (neutral != null && neutral.size >= 3) {
-            val ns = colorMemo.neutralScratch
-            ns[0] = neutral[0].toFloat()
-            ns[1] = neutral[1].toFloat()
-            ns[2] = neutral[2].toFloat()
-            true
-        } else {
-            false
+        if (t != null) {
+            for (i in 0 until 9) ccm[i] = t.getElement(i % 3, i / 3).toFloat()
         }
+        val ns = colorMemo.neutralScratch
+        val neutralSource = resolveViewfinderNeutral(
+            neutralR = neutral?.getOrNull(0)?.toFloat(),
+            neutralG = neutral?.getOrNull(1)?.toFloat(),
+            neutralB = neutral?.getOrNull(2)?.toFloat(),
+            gainR = gains?.red,
+            gainGe = gains?.greenEven,
+            gainGo = gains?.greenOdd,
+            gainB = gains?.blue,
+            out = ns,
+        )
+        val hasNeutral = neutralSource != NeutralSource.None
+        if (!hasCcm && !hasNeutral) return
         val first = colorMemo.isFirst
-        val correction = colorMemo.update(rgb, hasNeutral, ::labCast) ?: return
+        val correction = colorMemo.update(
+            rgbFromCamera = rgbFromCamera,
+            hasCcm = hasCcm,
+            hasNeutral = hasNeutral,
+            computeCast = ::labCast,
+            computeSceneRgb = ::sceneRgbFromCamera,
+        ) ?: return
         renderer.cameraColor = correction
-        if (first) Log.i(TAG, "viewfinder colour: CCM ${ccm.joinToString { "%.3f".format(it) }} → correction ${correction.joinToString { "%.3f".format(it) }}")
+        if (first) {
+            val sceneK = if (hasNeutral) calibration?.let { LabWhiteBalance.sceneKelvin(DngColor(ns, it)) } else null
+            val ccmSummary = if (hasCcm) ccm.joinToString { "%.3f".format(it) } else "none"
+            val neutralSummary = if (hasNeutral) "${ns.joinToString { "%.3f".format(it) }} ($neutralSource)" else "none"
+            Log.i(
+                TAG,
+                "viewfinder colour (${if (front) "front" else "back"}): CCM [$ccmSummary], " +
+                    "neutral [$neutralSummary], sceneK=${sceneK?.roundToInt() ?: "?"}, " +
+                    "correction [${correction.joinToString { "%.3f".format(it) }}]",
+            )
+        }
     }
 
     /** The viewfinder's Lab cast for the camera's grey [neutral]; null for none. */
@@ -2393,6 +2420,14 @@ class CameraController(private val context: Context, private val renderer: Viewf
         return LabWhiteBalance.castMatrix(cast)
     }
 
+    /** Scene-CCT Bradford-adapted sRGB-from-camera matrix matching `negs`/`rawler` in auto/Lab WB. */
+    private fun sceneRgbFromCamera(neutral: FloatArray): FloatArray? {
+        if (wbKelvin != null) return null
+        val cal = calibration ?: return null
+        val sceneK = LabWhiteBalance.sceneKelvin(DngColor(neutral, cal)) ?: return null
+        return cal.developedRgbFromCamera(sceneK)
+    }
+
     /**
      * Logs the camera's colour and RAW facts the develop doesn't use yet (film-look report change
      * 9): whether its per-unit calibration differs from identity (negs, through rawler, ignores
@@ -2404,13 +2439,16 @@ class CameraController(private val context: Context, private val renderer: Viewf
             t?.let { m -> (0 until 9).joinToString(" ") { "%.3f".format(m.getElement(it % 3, it / 3).toFloat()) } } ?: "none"
         Log.i(
             TAG,
-            "camera facts: hardware level ${chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)}, " +
+            "camera facts (${if (front) "front" else "back"}): hardware level ${chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)}, " +
                 // Shutter priority's speeds and the film-exposure plan's table (docs/plan-film-exposure.md).
                 "exposure time ${chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)} ns, " +
                 "ISO ${chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)}, " +
                 "max frame duration ${chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)} ns, " +
                 "lens shading in RAW ${chars.get(CameraCharacteristics.SENSOR_INFO_LENS_SHADING_APPLIED)}, " +
                 "post-RAW boost range ${chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)}, " +
+                "illuminants ${chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)}/${chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt()}, " +
+                "colorMatrix1 [${matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))}], " +
+                "colorMatrix2 [${matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))}], " +
                 "calibration1 [${matrix(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))}], " +
                 "calibration2 [${matrix(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2))}], " +
                 "forward1 [${matrix(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))}], " +
@@ -3435,12 +3473,12 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     private fun applyWhiteBalance(builder: CaptureRequest.Builder) {
         val kelvin = wbKelvin
-        if (kelvin == null) {
+        val cal = calibration
+        if (kelvin == null || cal == null) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
             return
         }
-        val cal = calibration ?: return
         val gains = cal.gains(kelvin)
         val ccm = cal.ccm(kelvin)
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
@@ -3456,15 +3494,69 @@ class CameraController(private val context: Context, private val renderer: Viewf
 
     private fun readCalibration(chars: CameraCharacteristics): Calibration? {
         fun matrix(t: ColorSpaceTransform?) = t?.let { m -> FloatArray(9) { i -> m.getElement(i % 3, i / 3).toFloat() } }
-        val k1 = IlluminantCalibration.kelvinForIlluminantCode(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)) ?: return null
-        val k2 = IlluminantCalibration.kelvinForIlluminantCode(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt()) ?: return null
-        val m1 = matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)) ?: return null
-        val m2 = matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)) ?: return null
-        return IlluminantCalibration.ordered(k1, m1, k2, m2)
+        return IlluminantCalibration.fromMatrices(
+            k1 = IlluminantCalibration.kelvinForIlluminantCode(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)),
+            cm1 = matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)),
+            cal1 = matrix(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)),
+            k2 = IlluminantCalibration.kelvinForIlluminantCode(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt()),
+            cm2 = matrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)),
+            cal2 = matrix(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)),
+        )
     }
+
+    internal enum class NeutralSource { SensorNeutral, ColorGains, None }
 
     companion object {
         private const val TAG = "CameraController"
+
+        /**
+         * Resolves the camera's neutral point `(nR, nG, nB)` into [out] from
+         * `SENSOR_NEUTRAL_COLOR_POINT`, falling back to `COLOR_CORRECTION_GAINS` (`[g/r, 1, g/b]`)
+         * whenever the sensor neutral point is absent, non-positive, or a `[1, 1, 1]` placeholder
+         * while `COLOR_CORRECTION_GAINS` carries active white-balance ratios.
+         */
+        internal fun resolveViewfinderNeutral(
+            neutralR: Float?,
+            neutralG: Float?,
+            neutralB: Float?,
+            gainR: Float?,
+            gainGe: Float?,
+            gainGo: Float?,
+            gainB: Float?,
+            out: FloatArray,
+        ): NeutralSource {
+            val validNeutral = neutralR != null && neutralG != null && neutralB != null &&
+                neutralR.isFinite() && neutralG.isFinite() && neutralB.isFinite() &&
+                neutralR > 1e-4f && neutralG > 1e-4f && neutralB > 1e-4f
+
+            val gainG = if (gainGe != null && gainGo != null && gainGe.isFinite() && gainGo.isFinite()) {
+                (gainGe + gainGo) * 0.5f
+            } else {
+                null
+            }
+            val validGains = gainR != null && gainG != null && gainB != null &&
+                gainR.isFinite() && gainG.isFinite() && gainB.isFinite() &&
+                gainR > 0.05f && gainG > 0.05f && gainB > 0.05f
+
+            if (validNeutral) {
+                val neutralIsPlaceholder = abs(neutralR - neutralG) < 1e-3f && abs(neutralB - neutralG) < 1e-3f
+                val gainsAreActive = validGains &&
+                    (abs(gainR / gainG - 1f) > 0.02f || abs(gainB / gainG - 1f) > 0.02f)
+                if (!(neutralIsPlaceholder && gainsAreActive)) {
+                    out[0] = neutralR
+                    out[1] = neutralG
+                    out[2] = neutralB
+                    return NeutralSource.SensorNeutral
+                }
+            }
+            if (validGains) {
+                out[0] = gainG / gainR
+                out[1] = 1f
+                out[2] = gainG / gainB
+                return NeutralSource.ColorGains
+            }
+            return NeutralSource.None
+        }
         /** Debounce before rebinding across a physical lens boundary during continuous pinch-to-zoom. */
         private const val PINCH_LENS_SWITCH_DEBOUNCE_MS = 120L
         /** How long a video test waits for the camera screen to have the camera open. */

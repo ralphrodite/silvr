@@ -49,4 +49,69 @@ class CameraColorTest {
         org.junit.Assert.assertNull(validCal.estimateKelvinAndTint(1f, Float.POSITIVE_INFINITY, 1f))
         org.junit.Assert.assertNull(CameraColor.invert(FloatArray(9) { Float.NaN }))
     }
+
+    @Test
+    fun correctionPreservesNeutralWhiteWhenHalCcmRowsAreUnnormalized() {
+        val rgb = CameraColor.rgbFromCamera(sensor)
+        // Simulate a front-camera HAL CCM whose rows don't sum to 1 (warm R bias 1.08, cool B 0.92).
+        val unnormalizedCcm = floatArrayOf(
+            rgb[0] * 1.08f, rgb[1] * 1.08f, rgb[2] * 1.08f,
+            rgb[3] * 1.00f, rgb[4] * 1.00f, rgb[5] * 1.00f,
+            rgb[6] * 0.92f, rgb[7] * 0.92f, rgb[8] * 0.92f,
+        )
+        val corr = CameraColor.correction(rgb, unnormalizedCcm)
+        val neutralOut = apply(corr, floatArrayOf(1f, 1f, 1f))
+        assertArrayEquals("Neutral white must stay neutral regardless of HAL CCM row scaling", floatArrayOf(1f, 1f, 1f), neutralOut, 1e-4f)
+    }
+
+    @Test
+    fun correctionGuardsAgainstPlaceholderIdentityHalCcm() {
+        val rgb = CameraColor.rgbFromCamera(sensor)
+        assertArrayEquals(
+            "Placeholder identity CCM in FAST mode must not double-apply rgbFromCamera",
+            CameraColor.IDENTITY,
+            CameraColor.correction(rgb, CameraColor.IDENTITY),
+            1e-5f,
+        )
+    }
+
+    @Test
+    fun developedRgbFromCameraPreservesWhiteAndMatchesD65Endpoint() {
+        val cmA = floatArrayOf(1.5315f, -0.4696f, -0.2151f, -0.4762f, 1.4453f, 0.0067f, -0.0717f, 0.2387f, 0.2330f)
+        val cmD65 = floatArrayOf(0.6668f, -0.1589f, -0.0857f, -0.5739f, 1.3898f, 0.1430f, -0.1379f, 0.2652f, 0.6036f)
+        val cal = IlluminantCalibration.ordered(2856f, cmA, 6504f, cmD65)
+
+        assertArrayEquals(cal.ccm(6504), cal.developedRgbFromCamera(6504f), 1e-4f)
+        for (k in floatArrayOf(2856f, 3400f, 4500f, 6504f, 8000f)) {
+            val m = cal.developedRgbFromCamera(k)
+            assertArrayEquals("white stays white at ${k}K", floatArrayOf(1f, 1f, 1f), apply(m, floatArrayOf(1f, 1f, 1f)), 1e-3f)
+        }
+    }
+
+    @Test
+    fun fromMatricesSupportsSingleIlluminantCodes18And19AndCameraCalibration() {
+        assertEquals(4874f, IlluminantCalibration.kelvinForIlluminantCode(18)!!, 0.1f)
+        assertEquals(6774f, IlluminantCalibration.kelvinForIlluminantCode(19)!!, 0.1f)
+
+        // Single-illuminant front camera with non-identity factory CameraCalibration (R 0.85, B 1.20).
+        val camCal = floatArrayOf(
+            0.85f, 0f, 0f,
+            0f, 1.00f, 0f,
+            0f, 0f, 1.20f,
+        )
+        val cal = IlluminantCalibration.fromMatrices(k1 = 6504f, cm1 = sensor, cal1 = camCal)
+        org.junit.Assert.assertNotNull("Single-illuminant sensor must still build IlluminantCalibration", cal)
+        val wp3200 = LabWhiteBalance.whitepoint(3200.0)
+        val xyz3200 = floatArrayOf(wp3200[0].toFloat(), wp3200[1].toFloat(), wp3200[2].toFloat())
+        val rawNeutral = apply(CameraColor.multiply(camCal, sensor), xyz3200)
+        val normalizedNeutral = floatArrayOf(rawNeutral[0] / rawNeutral[1], 1f, rawNeutral[2] / rawNeutral[1])
+
+        val estWithCal = LabWhiteBalance.sceneKelvin(DngColor(normalizedNeutral, cal!!))!!
+        assertEquals("Composed CameraCalibration recovers true 3200K illuminant", 3200f, estWithCal, 60f)
+
+        // Without CameraCalibration, the same neutral would be mis-estimated ~800 K cooler (~3998 K vs 3200 K).
+        val uncalibrated = IlluminantCalibration(6504f, sensor, 6504f, sensor)
+        val estUncalibrated = LabWhiteBalance.sceneKelvin(DngColor(normalizedNeutral, uncalibrated))!!
+        org.junit.Assert.assertTrue("Uncalibrated matrix skews cool ($estUncalibrated K vs 3200 K)", estUncalibrated > 3800f)
+    }
 }

@@ -21,6 +21,14 @@ object CameraColor {
         0.0193339f, 0.1191920f, 0.9503041f,
     )
 
+    private val BRADFORD = floatArrayOf(
+        0.8951f, 0.2664f, -0.1614f,
+        -0.7502f, 1.7135f, 0.0367f,
+        0.0389f, -0.0685f, 1.0296f,
+    )
+    private val BRADFORD_INVERSE = invert(BRADFORD)!!
+    private val D65_XYZ = floatArrayOf(0.95047f, 1.0f, 1.08883f)
+
     /**
      * Linear sRGB from white-balanced camera RGB, given the sensor's XYZ → camera matrix for
      * daylight (DNG ColorMatrix, Camera2 SENSOR_COLOR_TRANSFORM), the way dcraw and rawler
@@ -35,9 +43,60 @@ object CameraColor {
         return invert(camFromRgb) ?: IDENTITY
     }
 
-    /** From the preview's linear sRGB (made with [ccm]) to the develop's ([rgbFromCamera]). */
-    fun correction(rgbFromCamera: FloatArray, ccm: FloatArray): FloatArray =
-        invert(ccm)?.let { multiply(rgbFromCamera, it) } ?: IDENTITY
+    /**
+     * From the preview's linear sRGB (made with [ccm]) to the develop's ([rgbFromCamera]).
+     *
+     * Normalizes each row of [ccm] to sum to 1 before inverting so non-unit HAL CCM row sums
+     * (e.g. selfie ISP warmth bias or fixed-point rational drift) never shift neutral white
+     * `[1, 1, 1]` away from neutral. Also returns [IDENTITY] when a `COLOR_CORRECTION_MODE_FAST`
+     * HAL emits a placeholder identity CCM while [rgbFromCamera] is non-identity, avoiding
+     * double-applying the sensor matrix to already-sRGB preview pixels.
+     */
+    fun correction(rgbFromCamera: FloatArray, ccm: FloatArray): FloatArray {
+        if (isNearIdentity(ccm) && !isNearIdentity(rgbFromCamera)) return IDENTITY
+        val normalizedCcm = normalizeRows(ccm) ?: return IDENTITY
+        return invert(normalizedCcm)?.let { multiply(rgbFromCamera, it) } ?: IDENTITY
+    }
+
+    /** True when every entry of [m] is within `1e-3` of the 3×3 identity matrix. */
+    internal fun isNearIdentity(m: FloatArray): Boolean =
+        m.size >= 9 && (0 until 9).all { abs(m[it] - IDENTITY[it]) < 1e-3f }
+
+    /** Scales each row of a 3×3 matrix so its row sum equals 1; null if any row is degenerate. */
+    internal fun normalizeRows(m: FloatArray): FloatArray? {
+        if (m.size < 9) return null
+        val out = FloatArray(9)
+        for (r in 0 until 3) {
+            val a = m[3 * r]
+            val b = m[3 * r + 1]
+            val c = m[3 * r + 2]
+            val sum = a + b + c
+            if (!sum.isFinite() || abs(sum) < 1e-4f) return null
+            out[3 * r] = a / sum
+            out[3 * r + 1] = b / sum
+            out[3 * r + 2] = c / sum
+        }
+        return out
+    }
+
+    /** Bradford chromatic adaptation matrix from [srcXyz] to [dstXyz] (matches rawler's `bradford_adapt_xyz`). */
+    internal fun bradfordAdapt(srcXyz: FloatArray, dstXyz: FloatArray): FloatArray {
+        val s = FloatArray(3) { r -> BRADFORD[3 * r] * srcXyz[0] + BRADFORD[3 * r + 1] * srcXyz[1] + BRADFORD[3 * r + 2] * srcXyz[2] }
+        val d = FloatArray(3) { r -> BRADFORD[3 * r] * dstXyz[0] + BRADFORD[3 * r + 1] * dstXyz[1] + BRADFORD[3 * r + 2] * dstXyz[2] }
+        if ((0 until 3).any { !s[it].isFinite() || abs(s[it]) < 1e-6f || !d[it].isFinite() }) return IDENTITY
+        val scale = floatArrayOf(d[0] / s[0], 0f, 0f, 0f, d[1] / s[1], 0f, 0f, 0f, d[2] / s[2])
+        return multiply(BRADFORD_INVERSE, multiply(scale, BRADFORD))
+    }
+
+    internal fun xyzForKelvin(kelvin: Float): FloatArray {
+        val wp = LabWhiteBalance.whitepoint(kelvin.toDouble().coerceIn(1667.0, 25000.0))
+        return floatArrayOf(wp[0].toFloat(), wp[1].toFloat(), wp[2].toFloat())
+    }
+
+    internal fun bradfordFromD65(targetKelvin: Float): FloatArray {
+        if (abs(targetKelvin - 6504f) < 1f) return IDENTITY
+        return bradfordAdapt(D65_XYZ, xyzForKelvin(targetKelvin))
+    }
 
     fun multiply(a: FloatArray, b: FloatArray) = FloatArray(9) { i ->
         val r = i / 3
@@ -59,10 +118,11 @@ object CameraColor {
 }
 
 /**
- * A camera's colour calibration: its XYZ-to-camera matrices under two reference illuminants.
- * Both white-balance gains and the colour transform for a Kelvin come from the matrix interpolated
- * by inverse colour temperature (mireds), following DNG specification math. Shared between live
- * Camera2 preview telemetry and offline DNG scene analysis in the Editor.
+ * A camera's colour calibration: its XYZ-to-camera matrices under one or two reference illuminants
+ * (already composed with any per-unit `CameraCalibration` and `AnalogBalance` when built via
+ * [fromMatrices]). Both white-balance gains and the colour transform for a Kelvin come from the
+ * matrix interpolated by inverse colour temperature (mireds), following DNG specification math.
+ * Shared between live Camera2 preview telemetry and offline DNG scene analysis in the Editor.
  */
 class IlluminantCalibration(val t1: Float, val cm1: FloatArray, val t2: Float, val cm2: FloatArray) {
     fun matrix(kelvin: Int): FloatArray {
@@ -72,6 +132,22 @@ class IlluminantCalibration(val t1: Float, val cm1: FloatArray, val t2: Float, v
     }
 
     fun ccm(kelvin: Int): FloatArray = CameraColor.rgbFromCamera(matrix(kelvin))
+
+    /**
+     * The linear sRGB-from-camera matrix `negs`/`rawler` uses when developing an `AsShot`/`Lab`
+     * frame at [sceneKelvin]: mired-interpolated matrix right-multiplied by Bradford adaptation
+     * `D65 -> sceneKelvin`, then row-normalized and inverted (`rawimage.rs:resolve_d65_color_matrix`).
+     */
+    fun developedRgbFromCamera(sceneKelvin: Float): FloatArray {
+        val k = sceneKelvin.coerceIn(1667f, 25000f)
+        val xyzToCam = if (abs(t2 - t1) <= 100f) {
+            CameraColor.multiply(cm1, CameraColor.bradfordFromD65(t1))
+        } else {
+            val interp = matrix(k.roundToInt())
+            CameraColor.multiply(interp, CameraColor.bradfordFromD65(k))
+        }
+        return CameraColor.rgbFromCamera(xyzToCam)
+    }
 
     fun gains(kelvin: Int): FloatArray {
         val t = kelvin.toFloat().coerceIn(1667f, 25000f)
@@ -122,14 +198,60 @@ class IlluminantCalibration(val t1: Float, val cm1: FloatArray, val t2: Float, v
             17, 3 -> 2856f
             24 -> 3200f
             2, 12, 13, 14, 15 -> 4150f
+            18 -> 4874f
             23 -> 5003f
             1, 20, 4, 9 -> 5503f
             21, 10 -> 6504f
+            19 -> 6774f
             22, 11 -> 7504f
             else -> null
         }
 
         fun ordered(t1: Float, cm1: FloatArray, t2: Float, cm2: FloatArray): IlluminantCalibration =
             if (t1 <= t2) IlluminantCalibration(t1, cm1, t2, cm2) else IlluminantCalibration(t2, cm2, t1, cm1)
+
+        /**
+         * Builds an [IlluminantCalibration] from one or two `(illuminantKelvin, colorMatrix)` pairs,
+         * composing optional per-unit `CameraCalibration` (`SENSOR_CALIBRATION_TRANSFORM`) and
+         * `AnalogBalance` per the DNG spec (`AnalogBalance · CameraCalibration · ColorMatrix`).
+         * Falls back to single-illuminant calibration when only one valid pair is available.
+         */
+        fun fromMatrices(
+            k1: Float?,
+            cm1: FloatArray?,
+            cal1: FloatArray? = null,
+            k2: Float? = null,
+            cm2: FloatArray? = null,
+            cal2: FloatArray? = null,
+            analogBalance: FloatArray? = null,
+        ): IlluminantCalibration? {
+            fun compose(cm: FloatArray?, cal: FloatArray?): FloatArray? {
+                if (cm == null || cm.size < 9 || (0 until 9).any { !cm[it].isFinite() }) return null
+                val withCal = if (cal != null && cal.size >= 9 && (0 until 9).all { cal[it].isFinite() } && CameraColor.invert(cal) != null) {
+                    CameraColor.multiply(cal, cm)
+                } else {
+                    cm.copyOf(9)
+                }
+                if (analogBalance != null && analogBalance.size >= 3 && (0 until 3).all { analogBalance[it].isFinite() && analogBalance[it] > 1e-4f }) {
+                    val out = FloatArray(9)
+                    for (r in 0 until 3) {
+                        val b = analogBalance[r]
+                        out[3 * r] = withCal[3 * r] * b
+                        out[3 * r + 1] = withCal[3 * r + 1] * b
+                        out[3 * r + 2] = withCal[3 * r + 2] * b
+                    }
+                    return out
+                }
+                return withCal
+            }
+            val p1 = if (k1 != null) compose(cm1, cal1)?.let { k1 to it } else null
+            val p2 = if (k2 != null) compose(cm2, cal2)?.let { k2 to it } else null
+            return when {
+                p1 != null && p2 != null -> ordered(p1.first, p1.second, p2.first, p2.second)
+                p1 != null -> IlluminantCalibration(p1.first, p1.second, p1.first, p1.second)
+                p2 != null -> IlluminantCalibration(p2.first, p2.second, p2.first, p2.second)
+                else -> null
+            }
+        }
     }
 }
