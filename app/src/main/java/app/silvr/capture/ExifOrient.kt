@@ -20,6 +20,9 @@ private const val TIFF_TAG_EXIF_IFD = 0x8769
 private const val TIFF_TAG_ISO = 0x8827
 private const val TIFF_TAG_COLOR_MATRIX1 = 0xC621
 private const val TIFF_TAG_COLOR_MATRIX2 = 0xC622
+private const val TIFF_TAG_CAMERA_CALIBRATION1 = 0xC623
+private const val TIFF_TAG_CAMERA_CALIBRATION2 = 0xC624
+private const val TIFF_TAG_ANALOG_BALANCE = 0xC627
 private const val TIFF_TAG_AS_SHOT_NEUTRAL = 0xC628
 private const val TIFF_TAG_BASELINE_EXPOSURE = 0xC62A
 private const val TIFF_TAG_CAL_ILLUMINANT1 = 0xC65A
@@ -289,6 +292,9 @@ fun readDngSceneMetadata(file: File): DngSceneMetadata? = withTiffIfd0(file, "r"
     var aperture: Float? = null
     var cm1: FloatArray? = null
     var cm2: FloatArray? = null
+    var cal1: FloatArray? = null
+    var cal2: FloatArray? = null
+    var analogBalance: FloatArray? = null
     var ill1: Int? = null
     var ill2: Int? = null
     var asShotNeutral: FloatArray? = null
@@ -327,6 +333,15 @@ fun readDngSceneMetadata(file: File): DngSceneMetadata? = withTiffIfd0(file, "r"
                 }
                 TIFF_TAG_COLOR_MATRIX2 -> if (readCalibrationTags && cm2 == null) {
                     cm2 = readRationalArray(type, valueCount, 9, entry)
+                }
+                TIFF_TAG_CAMERA_CALIBRATION1 -> if (readCalibrationTags && cal1 == null) {
+                    cal1 = readRationalArray(type, valueCount, 9, entry)
+                }
+                TIFF_TAG_CAMERA_CALIBRATION2 -> if (readCalibrationTags && cal2 == null) {
+                    cal2 = readRationalArray(type, valueCount, 9, entry)
+                }
+                TIFF_TAG_ANALOG_BALANCE -> if (readCalibrationTags && analogBalance == null) {
+                    analogBalance = readRationalArray(type, valueCount, 3, entry)
                 }
                 TIFF_TAG_AS_SHOT_NEUTRAL -> if (readCalibrationTags && asShotNeutral == null) {
                     asShotNeutral = readRationalArray(type, valueCount, 3, entry)
@@ -376,14 +391,19 @@ fun readDngSceneMetadata(file: File): DngSceneMetadata? = withTiffIfd0(file, "r"
     }
 
     val neutral = asShotNeutral
-    val m1 = cm1
-    val m2 = cm2
     val k1 = IlluminantCalibration.kelvinForIlluminantCode(ill1)
     val k2 = IlluminantCalibration.kelvinForIlluminantCode(ill2)
-    val color = if (neutral != null && neutral[0] > 1e-4f && neutral[1] > 1e-4f && neutral[2] > 1e-4f &&
-        m1 != null && m2 != null && k1 != null && k2 != null
-    ) {
-        DngColor(neutral, IlluminantCalibration.ordered(k1, m1, k2, m2))
+    val calibration = IlluminantCalibration.fromMatrices(
+        k1 = k1,
+        cm1 = cm1,
+        cal1 = cal1,
+        k2 = k2,
+        cm2 = cm2,
+        cal2 = cal2,
+        analogBalance = analogBalance,
+    )
+    val color = if (neutral != null && neutral[0] > 1e-4f && neutral[1] > 1e-4f && neutral[2] > 1e-4f && calibration != null) {
+        DngColor(neutral, calibration)
     } else {
         null
     }

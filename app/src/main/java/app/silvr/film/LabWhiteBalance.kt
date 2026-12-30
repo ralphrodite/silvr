@@ -240,24 +240,30 @@ internal class ViewfinderColorMemo(private val neutralEpsilon: Float = 0.004f) {
 
     private val lastCcm = FloatArray(9)
     private var hasLastCcm = false
+    private var hadCcm = false
     private val lastNeutral = FloatArray(3)
     private var hasLastNeutral = false
     private var lastCast: FloatArray? = null
+    private var lastSceneRgb: FloatArray? = null
 
     val isFirst: Boolean get() = !hasLastCcm
 
     fun reset() {
         hasLastCcm = false
+        hadCcm = false
         hasLastNeutral = false
         lastCast = null
+        lastSceneRgb = null
     }
 
     /** Seeds the cached CCM after a manual WB lock so subsequent AWB frames compare cleanly. */
     fun setManualCcm(ccm: FloatArray) {
         ccm.copyInto(lastCcm, endIndex = 9)
         hasLastCcm = true
+        hadCcm = true
         hasLastNeutral = false
         lastCast = null
+        lastSceneRgb = null
     }
 
     /**
@@ -270,8 +276,27 @@ internal class ViewfinderColorMemo(private val neutralEpsilon: Float = 0.004f) {
         rgbFromCamera: FloatArray,
         hasNeutral: Boolean,
         computeCast: (FloatArray?) -> FloatArray?,
+    ): FloatArray? = update(
+        rgbFromCamera = rgbFromCamera,
+        hasCcm = true,
+        hasNeutral = hasNeutral,
+        computeCast = computeCast,
+        computeSceneRgb = null,
+    )
+
+    /**
+     * Full update supporting HALs that omit `COLOR_CORRECTION_TRANSFORM` ([hasCcm] = false, where
+     * the CCM undo stays [CameraColor.IDENTITY] while Lab cast still runs) and optional
+     * scene-CCT-adapted [rgbFromCamera] via [computeSceneRgb] (computed only when neutral moves).
+     */
+    inline fun update(
+        rgbFromCamera: FloatArray?,
+        hasCcm: Boolean,
+        hasNeutral: Boolean,
+        computeCast: (FloatArray?) -> FloatArray?,
+        noinline computeSceneRgb: ((FloatArray) -> FloatArray?)? = null,
     ): FloatArray? {
-        val ccmSame = hasLastCcm && (0 until 9).all { lastCcm[it] == ccmScratch[it] }
+        val ccmSame = hasLastCcm && hadCcm == hasCcm && (!hasCcm || (0 until 9).all { lastCcm[it] == ccmScratch[it] })
         val greyMoved = when {
             !hasNeutral -> hasLastNeutral
             !hasLastNeutral -> true
@@ -279,19 +304,27 @@ internal class ViewfinderColorMemo(private val neutralEpsilon: Float = 0.004f) {
         }
         if (ccmSame && !greyMoved) return null
 
-        ccmScratch.copyInto(lastCcm, endIndex = 9)
+        if (hasCcm) ccmScratch.copyInto(lastCcm, endIndex = 9)
         hasLastCcm = true
+        hadCcm = hasCcm
         if (greyMoved) {
             if (hasNeutral) {
                 neutralScratch.copyInto(lastNeutral, endIndex = 3)
                 hasLastNeutral = true
                 lastCast = computeCast(lastNeutral)
+                lastSceneRgb = computeSceneRgb?.invoke(lastNeutral)
             } else {
                 hasLastNeutral = false
                 lastCast = null
+                lastSceneRgb = null
             }
         }
-        val base = CameraColor.correction(rgbFromCamera, lastCcm)
+        val activeRgb = lastSceneRgb ?: rgbFromCamera
+        val base = if (hasCcm && activeRgb != null) {
+            CameraColor.correction(activeRgb, lastCcm)
+        } else {
+            CameraColor.IDENTITY
+        }
         return lastCast?.let { CameraColor.multiply(it, base) } ?: base
     }
 }

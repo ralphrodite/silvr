@@ -339,4 +339,38 @@ class CameraCalibrationAndMeteringTest {
         assertTrue(extreme[2] <= w && extreme[3] <= h)
         assertTrue(extreme[2] > extreme[0] && extreme[3] > extreme[1])
     }
+
+    @Test
+    fun resolveViewfinderNeutralFallsBackToColorGainsWhenMissingOrPlaceholder() {
+        val out = FloatArray(3)
+
+        // Valid SENSOR_NEUTRAL_COLOR_POINT wins over gains.
+        val s1 = CameraController.resolveViewfinderNeutral(0.55f, 1.0f, 0.72f, 2.0f, 1.0f, 1.0f, 1.5f, out)
+        assertEquals(CameraController.NeutralSource.SensorNeutral, s1)
+        assertEquals(0.55f, out[0], 1e-5f)
+        assertEquals(1.0f, out[1], 1e-5f)
+        assertEquals(0.72f, out[2], 1e-5f)
+
+        // Missing SENSOR_NEUTRAL_COLOR_POINT falls back to COLOR_CORRECTION_GAINS ([g/r, 1, g/b]).
+        val s2 = CameraController.resolveViewfinderNeutral(null, null, null, 2.0f, 1.0f, 1.0f, 1.25f, out)
+        assertEquals(CameraController.NeutralSource.ColorGains, s2)
+        assertEquals(0.5f, out[0], 1e-5f)
+        assertEquals(1.0f, out[1], 1e-5f)
+        assertEquals(0.8f, out[2], 1e-5f)
+
+        // Stubbed [1, 1, 1] neutral point while COLOR_CORRECTION_GAINS carries real WB falls back to gains.
+        val s3 = CameraController.resolveViewfinderNeutral(1.0f, 1.0f, 1.0f, 1.6f, 1.0f, 1.0f, 2.5f, out)
+        assertEquals(CameraController.NeutralSource.ColorGains, s3)
+        assertEquals(1f / 1.6f, out[0], 1e-5f)
+        assertEquals(1.0f, out[1], 1e-5f)
+        assertEquals(1f / 2.5f, out[2], 1e-5f)
+
+        // Both [1, 1, 1] stays SensorNeutral (pre-balanced sensor).
+        val s4 = CameraController.resolveViewfinderNeutral(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, out)
+        assertEquals(CameraController.NeutralSource.SensorNeutral, s4)
+
+        // Neither available -> None.
+        val s5 = CameraController.resolveViewfinderNeutral(0f, 0f, 0f, null, null, null, null, out)
+        assertEquals(CameraController.NeutralSource.None, s5)
+    }
 }

@@ -107,4 +107,52 @@ class ViewfinderColorMemoTest {
         val expected = FloatArray(9) { ref[it].toFloat() }
         assertArrayEquals(expected, m1, 0f)
     }
+
+    @Test
+    fun missingHalCcmStillAppliesLabCastAndHitsCacheWhenStationary() {
+        val memo = ViewfinderColorMemo(neutralEpsilon = 0.004f)
+        val cast = LabWhiteBalance.castMatrix(LabWhiteBalance.Cast(4500f, 3200f))
+        var castCalls = 0
+        floatArrayOf(0.52f, 1.0f, 0.78f).copyInto(memo.neutralScratch)
+
+        val first = memo.update(
+            rgbFromCamera = rgbFromCamera,
+            hasCcm = false,
+            hasNeutral = true,
+            computeCast = { castCalls++; cast },
+        )
+        assertNotNull("Missing CCM must still publish Lab cast", first)
+        assertArrayEquals(cast, first, 1e-6f)
+        assertEquals(1, castCalls)
+
+        val repeat = memo.update(
+            rgbFromCamera = rgbFromCamera,
+            hasCcm = false,
+            hasNeutral = true,
+            computeCast = { castCalls++; cast },
+        )
+        assertNull("Stationary missing-CCM frame must hit memo cache", repeat)
+        assertEquals(1, castCalls)
+    }
+
+    @Test
+    fun sceneRgbReplacesFixedD65MatrixWhenNeutralMoves() {
+        val memo = ViewfinderColorMemo(neutralEpsilon = 0.004f)
+        val sceneRgb = ccmB
+        var sceneRgbCalls = 0
+        ccmB.copyInto(memo.ccmScratch)
+        floatArrayOf(0.55f, 1.0f, 0.72f).copyInto(memo.neutralScratch)
+
+        // When computeSceneRgb returns ccmB and HAL CCM is also ccmB, base correction is identity.
+        val result = memo.update(
+            rgbFromCamera = rgbFromCamera,
+            hasCcm = true,
+            hasNeutral = true,
+            computeCast = { null },
+            computeSceneRgb = { sceneRgbCalls++; sceneRgb },
+        )
+        assertNotNull(result)
+        assertEquals(1, sceneRgbCalls)
+        assertArrayEquals(CameraColor.IDENTITY, result, 1e-4f)
+    }
 }
