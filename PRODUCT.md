@@ -65,7 +65,7 @@ on the device.
   Pending develops are queued in the background with live progress visibility.
 - **Honest HDR fallback:** when scene ISO exceeds the RAW HDR ceiling, capture falls back to a
   single RAW frame and surfaces that state clearly in the camera UI.
-- **Film & paper catalog:** 90 film and paper profiles from `negs` 0.22.1 (`spektrafilm`, `Fotufilm`,
+- **Film & paper catalog:** 90 film and paper profiles from `negs` 0.23.0 (`spektrafilm`, `Fotufilm`,
   and datasheet builds, CC BY-SA 4.0; see `THIRD_PARTY_NOTICES.md`) plus film-border scans.
 - **RAW video:** every frame is developed by `negs` just like a still (no LUT-over-processed-video
   mode). Clips record binned 12-bit RAW + PCM audio, develop in the background via

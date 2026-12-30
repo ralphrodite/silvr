@@ -1,11 +1,11 @@
 # Roadmap & Known Limitations
 
-## Current Status (`v0.2.0-beta.3`)
+## Current Status (`v0.2.0-beta.4`)
 
 Silvr is a working daily-driver Android film camera with:
 - Direct Camera2 single RAW, JPEG, RAW HDR burst, and handheld long-exposure capture across physical rear lenses (ultra-wide, main, and `5×`/`10×` telephoto via API 31+ `MultiResolutionImageReader`, standalone OEM IDs, and `setPhysicalCameraId` fallback)
 - Shutter-priority film exposure control and calibrated manual/auto white balance
-- Vendored `negs` 0.22.1 spectral film engine (90 film/paper profiles, borders, fused Vulkan WGSL compute shaders, and lossless GPU/CPU speedups)
+- Vendored `negs` 0.23.0 spectral film engine (90 film/paper profiles, borders, fused Vulkan WGSL compute shaders, and lossless GPU/CPU speedups)
 - End-to-end RAW video mode (`.slvraw` 24/30 fps capture + background `ClipDevelopService` → HEVC/AAC MP4)
 - MaterialGlass optical chrome + Apple HIG + Material 3 Expressive UI (`DESIGN.md`), darkroom editor, roll grid, contact sheets, and RAW archive
 - Android 15–17 ready packaging (16 KB ELF page alignment, APK Signature Scheme v3) with automated 2-PR beta releases and manual stable promotion

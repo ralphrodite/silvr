@@ -42,7 +42,7 @@ Everything happens **100% locally on your device**: Silvr requests no `INTERNET`
 - **Film-format mechanics:** `16 mm`, `Half`, `35 mm`, `120`, and `4×5` formats scale physical grain and halation geometry, paired with format-specific mechanical haptic waveforms.
 - **Real-time OpenGL ES 3.0 viewfinder:** 3D film LUT preview calibrated against Camera2 colour matrices (`ColorMatrix1/2` mired interpolation), async PBO histogram/luma readback (`AsyncPboReader`) & highlight zebras, tap-to-focus with edge peaking, grid & horizon level, EV drag, hold-to-compare, self-timer, intervalometer, and scene-aware film stock advice.
 
-### Spectral Film Engine & Catalog (`negs` 0.22.1)
+### Spectral Film Engine & Catalog (`negs` 0.23.0)
 - **90 film & paper profiles** from `spektrafilm`, `Fotufilm`, and datasheet builds (colour negative, slide/reversal E-6, cinema ECN-2, and black & white) with authentic print paper pairings (Endura, Crystal Archive, Kodak 2383).
 - **Lossless Vulkan GPU & CPU pipeline optimizations:** fused WGSL compute passes (log10 density, directional density subtraction, grain + USM + reduction), reusable GPU staging buffers, and zero-copy host pipelines that accelerate still & clip development without altering pixel output.
 - **Physical darkroom controls:** exposure, contrast, highlights/shadows, colour temperature/tint, dye coupler saturation, halation, grain, and authentic 35 mm / 120 film borders.
@@ -61,7 +61,7 @@ Everything happens **100% locally on your device**: Silvr requests no `INTERNET`
 flowchart LR
     Cam["Camera2 Multi-Lens (MultiRes RAW / Physical / JPEG)"] --> GL["GLES 3.0 Viewfinder (3D LUT + Peaking + Async PBO Meter)"]
     Cam --> Coord["CaptureCoordinator & RawRecorder"]
-    Coord -->|"JSON lines IPC"| Negs["libnegs.so (negs 0.22.1 Rust + Fused Vulkan WGSL)"]
+    Coord -->|"JSON lines IPC"| Negs["libnegs.so (negs 0.23.0 Rust + Fused Vulkan WGSL)"]
     Negs -->|"Developed JPEG / HEVC MP4"| Roll["Roll & Android MediaStore"]
     Roll --> UI["Jetpack Compose MaterialGlass + M3 Expressive UI"]
 ```
@@ -117,7 +117,7 @@ On Windows PowerShell, run `.\gradlew.bat` in place of `./gradlew`. For full cro
 │       ├── settings/        # DataStore preferences
 │       ├── sound/           # Shutter timing, mechanical haptics, optional WAV loader
 │       └── ui/              # MaterialGlass + M3 Expressive screens & ui/expressive/ kit
-├── third_party/negs/        # Vendored GPL-3.0 Rust film engine (0.22.1 + VENDORED.md)
+├── third_party/negs/        # Vendored GPL-3.0 Rust film engine (0.23.0 + VENDORED.md)
 ├── tools/
 │   ├── build/               # Engine cross-compile scripts, negs Android patcher, auto-release CLI
 │   ├── assets/              # Reproducible font, icon, launcher icon, and LUT scripts
