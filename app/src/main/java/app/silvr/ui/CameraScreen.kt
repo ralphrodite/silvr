@@ -1741,8 +1741,6 @@ fun CameraScreen(
                 }
             }
         }
-        }
-        }
 
         if (controlsOpen && !isVideoRecording) {
             CameraControlsSheetHost(
@@ -1799,6 +1797,8 @@ fun CameraScreen(
                 onAspect = { aspect -> update { it.copy(aspect = aspect) } },
                 onGrid = { grid -> update { it.copy(grid = grid) } },
             )
+        }
+        }
         }
 
         val styleSlideSpec = if (reducedMotion) snap<IntOffset>() else MaterialTheme.motionScheme.defaultSpatialSpec()

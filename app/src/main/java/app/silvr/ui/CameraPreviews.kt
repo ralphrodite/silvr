@@ -1,18 +1,15 @@
 package app.silvr.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -26,6 +23,7 @@ import app.silvr.camera.TimerMode
 import app.silvr.camera.VideoRecordingState
 import app.silvr.film.VideoAspect
 import app.silvr.film.VideoStocks
+import app.silvr.glass.GlassScope
 import app.silvr.settings.SilvrSettings
 import app.silvr.ui.expressive.CaptureKind
 import app.silvr.ui.expressive.FilmCardItem
@@ -207,43 +205,40 @@ fun CameraControlsSheetPreview() {
     val settings = SilvrSettings(shutterSpeed = ShutterSpeed.S2)
     val cam = previewCam.copy(minExposureNs = 14_000L, maxExposureNs = 1_000_000_000L, shortestRawFrameNs = 50_000_000L)
     SilvrTheme(filmTheme = FilmPalette.forId("kodak_portra_400")) {
-        Box(
-            Modifier
+        GlassScope(
+            modifier = Modifier
                 .fillMaxSize()
-                .background(SilvrColors.scrim),
-            contentAlignment = Alignment.BottomCenter,
+                .background(SilvrColors.photoMatte),
+            appearance = SilvrGlass.LiveAppearance,
         ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = SilvrShape.SheetTop,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ) {
-                Column(
+            Box(Modifier.fillMaxSize()) {
+                Box(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = Space.x4, vertical = Space.x4),
-                    verticalArrangement = Arrangement.spacedBy(Space.x4),
-                ) {
-                    Text("Camera controls", style = MaterialTheme.typography.titleLarge)
-                    CameraControlsSheetContent(
-                        settings = settings,
-                        cam = cam,
-                        hdrSkipped = false,
-                        onMode = {},
-                        onShutter = {},
-                        onTimer = {},
-                        onIntervalSeconds = {},
-                        onIntervalShots = {},
-                        onWb = {},
-                        onMeter = {},
-                        onFilmFormat = {},
-                        onAspect = {},
-                        onGrid = {},
-                        onEv = {},
-                        onResetEv = {},
-                    )
-                }
+                        .aspectRatio(settings.aspect.portrait)
+                        .align(Alignment.Center)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant),
+                )
+                CameraControlsSheet(
+                    settings = settings,
+                    cam = cam,
+                    hdrSkipped = false,
+                    exposureNs = ShutterSpeed.S2.ns,
+                    filmIso = 400,
+                    onDismiss = {},
+                    onMode = {},
+                    onShutter = {},
+                    onTimer = {},
+                    onIntervalSeconds = {},
+                    onIntervalShots = {},
+                    onWb = {},
+                    onMeter = {},
+                    onFilmFormat = {},
+                    onAspect = {},
+                    onGrid = {},
+                    onEv = {},
+                    onResetEv = {},
+                )
             }
         }
     }
@@ -423,53 +418,40 @@ fun CameraVideoSidewaysScopePreview() {
 @Composable
 fun VideoControlsSheetPreview() {
     SilvrTheme(filmTheme = FilmPalette.forId(VideoStocks.DEFAULT_STOCK_ID)) {
-        Box(
-            Modifier
+        GlassScope(
+            modifier = Modifier
                 .fillMaxSize()
-                .background(SilvrColors.scrim),
-            contentAlignment = Alignment.BottomCenter,
+                .background(SilvrColors.photoMatte),
+            appearance = SilvrGlass.LiveAppearance,
         ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = SilvrShape.SheetTop,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ) {
-                Column(
+            Box(Modifier.fillMaxSize()) {
+                Box(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = Space.x4, vertical = Space.x4),
-                    verticalArrangement = Arrangement.spacedBy(Space.x4),
-                ) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "Video controls",
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            videoControlsReadout(exposureNs = 16_666_667L, filmIso = 500, remainingSeconds = 300L),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    VideoControlsSheetContent(
-                        settings = SilvrSettings(videoAspect = VideoAspect.Scope239),
-                        cam = previewCam.copy(minZoom = 1f, maxZoom = 1f, zoom = 1f, ev = 0.3f),
-                        hasAudioPermission = true,
-                        audioDenied = false,
-                        audioBlocked = false,
-                        onEv = {},
-                        onResetEv = {},
-                        onVideoFps = {},
-                        onVideoAspect = {},
-                        onVideoGate = {},
-                        onVideoWb = {},
-                        onVideoSound = {},
-                        onMeter = {},
-                        onGrid = {},
-                    )
-                }
+                        .aspectRatio(9f / 16f)
+                        .align(Alignment.Center)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant),
+                )
+                VideoControlsSheet(
+                    settings = SilvrSettings(videoAspect = VideoAspect.Scope239),
+                    cam = previewCam.copy(minZoom = 1f, maxZoom = 1f, zoom = 1f, ev = 0.3f),
+                    exposureNs = 16_666_667L,
+                    filmIso = 500,
+                    remainingSeconds = 300L,
+                    hasAudioPermission = true,
+                    audioDenied = false,
+                    audioBlocked = false,
+                    onDismiss = {},
+                    onEv = {},
+                    onResetEv = {},
+                    onVideoFps = {},
+                    onVideoAspect = {},
+                    onVideoGate = {},
+                    onVideoWb = {},
+                    onVideoSound = {},
+                    onMeter = {},
+                    onGrid = {},
+                )
             }
         }
     }

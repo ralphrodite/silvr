@@ -41,7 +41,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -77,25 +80,25 @@ import app.silvr.settings.Aspect
 import app.silvr.settings.SilvrSettings
 import app.silvr.ui.expressive.CaptureKind
 import app.silvr.ui.expressive.CaptureSwitch
-import app.silvr.ui.expressive.ChipChoice
-import app.silvr.ui.expressive.ChoiceRow
-import app.silvr.ui.expressive.ConnectedChoice
-import app.silvr.ui.expressive.ExposureControl
 import app.silvr.ui.expressive.FilmCardItem
 import app.silvr.ui.expressive.FilmCarousel
 import app.silvr.ui.expressive.FilmRollArt
 import app.silvr.ui.expressive.FilmTriggerPill
+import app.silvr.ui.expressive.GlassControlSection
+import app.silvr.ui.expressive.GlassFloatingSheet
+import app.silvr.ui.expressive.GlassM3ChipChoice
+import app.silvr.ui.expressive.GlassM3ExposureControl
+import app.silvr.ui.expressive.GlassM3SegmentedChoice
+import app.silvr.ui.expressive.GlassSwitchListItem
 import app.silvr.ui.expressive.LastShotButton
 import app.silvr.ui.expressive.ModePill
 import app.silvr.ui.expressive.OverlayIconButton
 import app.silvr.ui.expressive.RoundIconButton
 import app.silvr.ui.expressive.ShutterSeat
-import app.silvr.ui.expressive.SilvrSheet
 import app.silvr.ui.expressive.SilvrShutter
 import app.silvr.ui.expressive.SilvrShutterState
 import app.silvr.ui.expressive.StatusPill
 import app.silvr.ui.expressive.StatusTone
-import app.silvr.ui.expressive.SwitchRow
 import app.silvr.ui.expressive.canister
 import app.silvr.ui.expressive.carouselOrder
 
@@ -853,13 +856,15 @@ internal fun CameraDeck(
     }
 }
 
-// ---- Camera controls sheet --------------------------------------------------------------------------
+// ---- Camera controls sheet (G1: Floating Liquid-Glass Tabbed Sheet) ---------------------------------
+
+private val PhotoControlTabs = listOf("Shoot", "Format", "Assist")
+private val VideoControlTabs = listOf("Capture", "Gate", "Assist")
 
 /**
- * Camera controls, opened from the mode pill: the live readout in the header (the clean camera has
- * none of its own), then exposure first (slider and Reset; with no EV button it's the one control
- * the viewfinder's drag also sets), capture mode, shutter, film format, frame ratio, white balance,
- * self-timer, exposure meter and grid. Flash has its own button.
+ * Floating refractive MaterialGlass camera controls opened from the mode pill inside [CameraScreen]'s
+ * [app.silvr.glass.GlassScope], keeping the live viewfinder visible and refracted beneath. Organised
+ * into three built-in Compose M3 tabs (`Shoot`, `Format`, `Assist`).
  */
 @Composable
 internal fun CameraControlsSheet(
@@ -883,16 +888,39 @@ internal fun CameraControlsSheet(
     onGrid: (Boolean) -> Unit,
     onEv: (Float) -> Unit,
     onResetEv: () -> Unit,
+    initialTab: Int = 0,
 ) {
-    SilvrSheet(title = "Camera controls", onDismiss = onDismiss, note = cameraControlsReadout(exposureNs, filmIso)) {
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, PhotoControlTabs.lastIndex)) }
+    GlassFloatingSheet(
+        title = "Camera controls",
+        onDismiss = onDismiss,
+        note = cameraControlsReadout(exposureNs, filmIso),
+        tabs = PhotoControlTabs,
+        selectedTab = selectedTab,
+        onSelectTab = { selectedTab = it },
+    ) {
         CameraControlsSheetContent(
-            settings, cam, hdrSkipped, onMode, onShutter, onTimer, onIntervalSeconds, onIntervalShots,
-            onWb, onMeter, onFilmFormat, onAspect, onGrid, onEv, onResetEv,
+            settings = settings,
+            cam = cam,
+            hdrSkipped = hdrSkipped,
+            onMode = onMode,
+            onShutter = onShutter,
+            onTimer = onTimer,
+            onIntervalSeconds = onIntervalSeconds,
+            onIntervalShots = onIntervalShots,
+            onWb = onWb,
+            onMeter = onMeter,
+            onFilmFormat = onFilmFormat,
+            onAspect = onAspect,
+            onGrid = onGrid,
+            onEv = onEv,
+            onResetEv = onResetEv,
+            selectedTab = selectedTab,
         )
     }
 }
 
-/** [CameraControlsSheet]'s rows, apart from the sheet so a preview can show them. */
+/** [CameraControlsSheet]'s active tab body, factored out so previews can render individual tabs. */
 @Composable
 internal fun CameraControlsSheetContent(
     settings: SilvrSettings,
@@ -911,6 +939,7 @@ internal fun CameraControlsSheetContent(
     onEv: (Float) -> Unit,
     onResetEv: () -> Unit,
     modifier: Modifier = Modifier,
+    selectedTab: Int = 0,
 ) {
     val mode = captureModeOf(settings)
     val modeNote = captureModePopoverNote(mode, rawSupported = cam.raw, cameraReady = cam.ready, hdrSkipped = hdrSkipped)
@@ -918,71 +947,135 @@ internal fun CameraControlsSheetContent(
         modifier
             .fillMaxWidth()
             .heightIn(max = SilvrSize.SheetMaxHeight)
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = Space.x4),
-        verticalArrangement = Arrangement.spacedBy(Space.x5),
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Space.x4),
     ) {
-        if (cam.evMax > cam.evMin + 0.01f) {
-            ExposureControl(
-                ev = cam.ev,
-                min = cam.evMin,
-                max = cam.evMax,
-                step = evThirdStep(cam.evStep),
-                onEv = onEv,
-                onReset = onResetEv,
-            )
-        }
-        ChoiceRow("Capture mode", note = modeNote ?: modeDescription(mode), noteIsLive = modeNote != null) {
-            ConnectedChoice(CaptureMode.entries, mode, { it.label }, onMode, "Capture mode", dimmedSelected = modeNote != null)
-        }
-        // Shutter priority (docs/plan-film-exposure.md, section 2): twelve speeds scroll as
-        // chips, like white balance (DESIGN.md:301), only those the camera can expose.
-        ChoiceRow("Shutter", note = shutterRowNote(settings, cam)) {
-            ChipChoice(
-                ShutterPriority.available(cam.minExposureNs, cam.maxExposureNs),
-                settings.shutterSpeed,
-                { it.label },
-                onShutter,
-                "Shutter",
-                optionDescription = { if (it == ShutterSpeed.Auto) "Shutter from the meter" else "Shutter ${shutterWithUnit(it.ns)}" },
-            )
-        }
-        ChoiceRow("Film format") {
-            ConnectedChoice(FilmFormat.entries, settings.filmFormat, { it.label }, onFilmFormat, "Film format")
-        }
-        ChoiceRow("Frame ratio") {
-            ConnectedChoice(Aspect.entries, settings.aspect, { it.label }, onAspect, "Frame ratio")
-        }
-        ChoiceRow("White balance", note = if (settings.wbKelvin == null) "Lab, from the light" else null) {
-            ChipChoice(WB_PRESETS, settings.wbKelvin, ::wbChipLabel, onWb, "White balance", optionDescription = ::wbDescription)
-        }
-        ChoiceRow("Self-timer") {
-            ConnectedChoice(TimerMode.entries, settings.timerMode, ::timerLabel, onTimer, "Self-timer")
-        }
-        if (settings.timerMode == TimerMode.Interval) {
-            ChoiceRow("Interval delay") {
-                ChipChoice(CaptureSequencer.INTERVAL_SECOND_CHOICES, settings.intervalSeconds, { "$it s" }, onIntervalSeconds, "Interval delay")
+        when (selectedTab) {
+            0 -> {
+                if (cam.evMax > cam.evMin + 0.01f) {
+                    GlassM3ExposureControl(
+                        ev = cam.ev,
+                        min = cam.evMin,
+                        max = cam.evMax,
+                        step = evThirdStep(cam.evStep),
+                        onEv = onEv,
+                        onReset = onResetEv,
+                    )
+                }
+                GlassControlSection(
+                    title = "Capture mode",
+                    note = modeNote ?: modeDescription(mode),
+                    noteIsLive = modeNote != null,
+                ) {
+                    GlassM3SegmentedChoice(
+                        options = CaptureMode.entries,
+                        selected = mode,
+                        label = { it.label },
+                        onSelect = onMode,
+                        description = "Capture mode",
+                        dimmedSelected = modeNote != null,
+                    )
+                }
+                // Shutter priority (docs/plan-film-exposure.md, section 2): twelve speeds scroll as
+                // pill chips, only those the camera can expose.
+                GlassControlSection(
+                    title = "Shutter",
+                    note = shutterRowNote(settings, cam),
+                ) {
+                    GlassM3ChipChoice(
+                        options = ShutterPriority.available(cam.minExposureNs, cam.maxExposureNs),
+                        selected = settings.shutterSpeed,
+                        label = { it.label },
+                        onSelect = onShutter,
+                        description = "Shutter",
+                        optionDescription = {
+                            if (it == ShutterSpeed.Auto) "Shutter from the meter" else "Shutter ${shutterWithUnit(it.ns)}"
+                        },
+                    )
+                }
             }
-            ChoiceRow("Interval shots") {
-                ChipChoice(
-                    CaptureSequencer.INTERVAL_SHOT_CHOICES,
-                    settings.intervalShots,
-                    { CaptureSequencer.formatIntervalTarget(it) },
-                    onIntervalShots,
-                    "Interval shots",
+            1 -> {
+                GlassControlSection(title = "Film format") {
+                    GlassM3SegmentedChoice(
+                        options = FilmFormat.entries,
+                        selected = settings.filmFormat,
+                        label = { it.label },
+                        onSelect = onFilmFormat,
+                        description = "Film format",
+                    )
+                }
+                GlassControlSection(title = "Frame ratio") {
+                    GlassM3SegmentedChoice(
+                        options = Aspect.entries,
+                        selected = settings.aspect,
+                        label = { it.label },
+                        onSelect = onAspect,
+                        description = "Frame ratio",
+                    )
+                }
+                GlassControlSection(
+                    title = "White balance",
+                    note = if (settings.wbKelvin == null) "Lab, from the light" else null,
+                ) {
+                    GlassM3ChipChoice(
+                        options = WB_PRESETS,
+                        selected = settings.wbKelvin,
+                        label = ::wbChipLabel,
+                        onSelect = onWb,
+                        description = "White balance",
+                        optionDescription = ::wbDescription,
+                    )
+                }
+            }
+            else -> {
+                GlassControlSection(title = "Self-timer") {
+                    GlassM3SegmentedChoice(
+                        options = TimerMode.entries,
+                        selected = settings.timerMode,
+                        label = ::timerLabel,
+                        onSelect = onTimer,
+                        description = "Self-timer",
+                    )
+                }
+                if (settings.timerMode == TimerMode.Interval) {
+                    GlassControlSection(title = "Interval delay") {
+                        GlassM3ChipChoice(
+                            options = CaptureSequencer.INTERVAL_SECOND_CHOICES,
+                            selected = settings.intervalSeconds,
+                            label = { "$it s" },
+                            onSelect = onIntervalSeconds,
+                            description = "Interval delay",
+                        )
+                    }
+                    GlassControlSection(title = "Interval shots") {
+                        GlassM3ChipChoice(
+                            options = CaptureSequencer.INTERVAL_SHOT_CHOICES,
+                            selected = settings.intervalShots,
+                            label = { CaptureSequencer.formatIntervalTarget(it) },
+                            onSelect = onIntervalShots,
+                            description = "Interval shots",
+                        )
+                    }
+                }
+                GlassControlSection(title = "Exposure meter") {
+                    GlassM3SegmentedChoice(
+                        options = LumaMeterMode.entries,
+                        selected = settings.lumaMeter,
+                        label = ::meterLabel,
+                        onSelect = onMeter,
+                        description = "Exposure meter",
+                    )
+                }
+                GlassSwitchListItem(
+                    title = "Grid and level",
+                    checked = settings.grid,
+                    onCheckedChange = onGrid,
+                    description = "Thirds guide and horizon level",
+                    leading = Symbol.GridOn,
+                    framed = true,
                 )
             }
         }
-        ChoiceRow("Exposure meter") {
-            ConnectedChoice(LumaMeterMode.entries, settings.lumaMeter, ::meterLabel, onMeter, "Exposure meter")
-        }
-        SwitchRow(
-            title = "Grid and level",
-            checked = settings.grid,
-            onCheckedChange = onGrid,
-            shape = SilvrShape.ListOnly,
-            description = "Thirds guide and horizon level",
-        )
     }
 }
 
@@ -994,9 +1087,8 @@ private fun modeDescription(mode: CaptureMode): String = when (mode) {
 }
 
 /**
- * Video controls sheet, opened from the video mode pill (docs/plan-video-mode.md): header readout
- * with remaining recording capacity, then exposure, frame rate, frame size (Full disabled with
- * gates note), aspect, cinema gate, white balance, sound, exposure meter, and grid & level.
+ * Floating refractive MaterialGlass video controls opened from the video mode pill inside
+ * [CameraScreen]'s [app.silvr.glass.GlassScope], organised into `Capture`, `Gate`, and `Assist`.
  */
 @Composable
 internal fun VideoControlsSheet(
@@ -1019,9 +1111,18 @@ internal fun VideoControlsSheet(
     onVideoSound: (Boolean) -> Unit,
     onMeter: (LumaMeterMode) -> Unit,
     onGrid: (Boolean) -> Unit,
+    initialTab: Int = 0,
 ) {
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, VideoControlTabs.lastIndex)) }
     val readout = videoControlsReadout(exposureNs, filmIso, remainingSeconds)
-    SilvrSheet(title = "Video controls", onDismiss = onDismiss, note = readout) {
+    GlassFloatingSheet(
+        title = "Video controls",
+        onDismiss = onDismiss,
+        note = readout,
+        tabs = VideoControlTabs,
+        selectedTab = selectedTab,
+        onSelectTab = { selectedTab = it },
+    ) {
         VideoControlsSheetContent(
             settings = settings,
             cam = cam,
@@ -1037,11 +1138,12 @@ internal fun VideoControlsSheet(
             onVideoSound = onVideoSound,
             onMeter = onMeter,
             onGrid = onGrid,
+            selectedTab = selectedTab,
         )
     }
 }
 
-/** Scrollable body of [VideoControlsSheet], factored out so host previews render every row inline. */
+/** Active tab body of [VideoControlsSheet], factored out so previews render cleanly. */
 @Composable
 internal fun VideoControlsSheetContent(
     settings: SilvrSettings,
@@ -1059,112 +1161,131 @@ internal fun VideoControlsSheetContent(
     onMeter: (LumaMeterMode) -> Unit,
     onGrid: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    selectedTab: Int = 0,
 ) {
     val soundOn = settings.videoSound && hasAudioPermission
     Column(
         modifier
             .fillMaxWidth()
             .heightIn(max = SilvrSize.SheetMaxHeight)
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = Space.x4),
-        verticalArrangement = Arrangement.spacedBy(Space.x5),
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Space.x4),
     ) {
-        if (cam.evMax > cam.evMin + 0.01f) {
-            ExposureControl(
-                ev = cam.ev,
-                min = cam.evMin,
-                max = cam.evMax,
-                step = evThirdStep(cam.evStep),
-                onEv = onEv,
-                onReset = onResetEv,
-            )
-        }
-        ChoiceRow("Frame rate", note = "${settings.videoFps.fps} fps") {
-            ConnectedChoice(
-                options = VideoFps.entries,
-                selected = settings.videoFps,
-                label = { it.label },
-                onSelect = onVideoFps,
-                description = "Frame rate",
-                optionDescription = { "${it.fps} frames per second" },
-            )
-        }
-        ChoiceRow("Frame size", note = "${VideoFrameSize.Standard.width}×${VideoFrameSize.Standard.height}") {
-            Column(verticalArrangement = Arrangement.spacedBy(Space.x2)) {
-                ConnectedChoice(
-                    options = VideoFrameSize.entries,
-                    selected = VideoFrameSize.Standard,
-                    label = { it.label },
-                    onSelect = {},
-                    description = "Frame size",
-                    enabled = { it.enabled },
-                    optionDescription = { size ->
-                        if (size.enabled) "${size.label}, ${size.width} by ${size.height}"
-                        else "${size.label}, unavailable"
-                    },
+        when (selectedTab) {
+            0 -> {
+                if (cam.evMax > cam.evMin + 0.01f) {
+                    GlassM3ExposureControl(
+                        ev = cam.ev,
+                        min = cam.evMin,
+                        max = cam.evMax,
+                        step = evThirdStep(cam.evStep),
+                        onEv = onEv,
+                        onReset = onResetEv,
+                    )
+                }
+                GlassControlSection(title = "Frame rate", note = "${settings.videoFps.fps} fps") {
+                    GlassM3SegmentedChoice(
+                        options = VideoFps.entries,
+                        selected = settings.videoFps,
+                        label = { it.label },
+                        onSelect = onVideoFps,
+                        description = "Frame rate",
+                        optionDescription = { "${it.fps} frames per second" },
+                    )
+                }
+                GlassControlSection(
+                    title = "Frame size",
+                    note = "${VideoFrameSize.Standard.width}×${VideoFrameSize.Standard.height}",
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.x2)) {
+                        GlassM3SegmentedChoice(
+                            options = VideoFrameSize.entries,
+                            selected = VideoFrameSize.Standard,
+                            label = { it.label },
+                            onSelect = {},
+                            description = "Frame size",
+                            enabled = { it.enabled },
+                            optionDescription = { size ->
+                                if (size.enabled) "${size.label}, ${size.width} by ${size.height}"
+                                else "${size.label}, unavailable"
+                            },
+                        )
+                        Text(
+                            "Full (${VideoFrameSize.Full.width}×${VideoFrameSize.Full.height}) stays off until capture, FOV, and encoder checks pass.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilvrColors.onPhotoMatteVariant,
+                        )
+                    }
+                }
+            }
+            1 -> {
+                GlassControlSection(
+                    title = "Aspect",
+                    note = if (settings.videoAspect.landscapeOnly) "Landscape only" else "Follows phone",
+                ) {
+                    GlassM3SegmentedChoice(
+                        options = VideoAspect.entries,
+                        selected = settings.videoAspect,
+                        label = { it.label },
+                        onSelect = onVideoAspect,
+                        description = "Aspect",
+                    )
+                }
+                GlassControlSection(title = "Gate") {
+                    GlassM3SegmentedChoice(
+                        options = VideoGate.entries,
+                        selected = settings.videoGate,
+                        label = { it.label },
+                        onSelect = onVideoGate,
+                        description = "Gate",
+                    )
+                }
+                GlassControlSection(
+                    title = "White balance",
+                    note = if (settings.videoWbKelvin == null) "Lab, from the light" else null,
+                ) {
+                    GlassM3ChipChoice(
+                        options = WB_PRESETS,
+                        selected = settings.videoWbKelvin,
+                        label = ::videoWbChipLabel,
+                        onSelect = onVideoWb,
+                        description = "White balance",
+                        optionDescription = ::wbDescription,
+                    )
+                }
+            }
+            else -> {
+                GlassSwitchListItem(
+                    title = "Sound",
+                    checked = soundOn,
+                    onCheckedChange = onVideoSound,
+                    description = videoSoundDescription(
+                        soundEnabled = soundOn,
+                        hasAudioPermission = hasAudioPermission,
+                        audioDenied = audioDenied,
+                        audioBlocked = audioBlocked,
+                    ),
+                    leading = Symbol.Sound,
+                    framed = true,
                 )
-                Text(
-                    "Full (${VideoFrameSize.Full.width}×${VideoFrameSize.Full.height}) stays off until capture, FOV, and encoder checks pass.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                GlassControlSection(title = "Exposure meter") {
+                    GlassM3SegmentedChoice(
+                        options = LumaMeterMode.entries,
+                        selected = settings.lumaMeter,
+                        label = ::meterLabel,
+                        onSelect = onMeter,
+                        description = "Exposure meter",
+                    )
+                }
+                GlassSwitchListItem(
+                    title = "Grid and level",
+                    checked = settings.grid,
+                    onCheckedChange = onGrid,
+                    description = "Thirds guide and horizon level",
+                    leading = Symbol.GridOn,
+                    framed = true,
                 )
             }
         }
-        ChoiceRow("Aspect", note = if (settings.videoAspect.landscapeOnly) "Landscape only" else "Follows phone") {
-            ConnectedChoice(
-                options = VideoAspect.entries,
-                selected = settings.videoAspect,
-                label = { it.label },
-                onSelect = onVideoAspect,
-                description = "Aspect",
-            )
-        }
-        ChoiceRow("Gate") {
-            ConnectedChoice(
-                options = VideoGate.entries,
-                selected = settings.videoGate,
-                label = { it.label },
-                onSelect = onVideoGate,
-                description = "Gate",
-            )
-        }
-        ChoiceRow("White balance", note = if (settings.videoWbKelvin == null) "Lab, from the light" else null) {
-            ChipChoice(
-                options = WB_PRESETS,
-                selected = settings.videoWbKelvin,
-                label = ::videoWbChipLabel,
-                onSelect = onVideoWb,
-                description = "White balance",
-                optionDescription = ::wbDescription,
-            )
-        }
-        SwitchRow(
-            title = "Sound",
-            checked = soundOn,
-            onCheckedChange = onVideoSound,
-            shape = SilvrShape.ListOnly,
-            description = videoSoundDescription(
-                soundEnabled = soundOn,
-                hasAudioPermission = hasAudioPermission,
-                audioDenied = audioDenied,
-                audioBlocked = audioBlocked,
-            ),
-        )
-        ChoiceRow("Exposure meter") {
-            ConnectedChoice(
-                options = LumaMeterMode.entries,
-                selected = settings.lumaMeter,
-                label = ::meterLabel,
-                onSelect = onMeter,
-                description = "Exposure meter",
-            )
-        }
-        SwitchRow(
-            title = "Grid and level",
-            checked = settings.grid,
-            onCheckedChange = onGrid,
-            shape = SilvrShape.ListOnly,
-            description = "Thirds guide and horizon level",
-        )
     }
 }
