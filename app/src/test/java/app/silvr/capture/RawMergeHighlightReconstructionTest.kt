@@ -142,6 +142,117 @@ class RawMergeHighlightReconstructionTest {
         assertTrue("Recovered highlight/shadow ratio ($ratio) should reflect unclipped 2400:120 (~20x), not clipped (~8x)", ratio in 16.0..24.0)
     }
 
+    @Test
+    fun ghostedDarkBracketInBrightSkyDoesNotSpikeClippedChannels() = runBlocking {
+        // Reproduces the bright-sky yellow-band + 9x9-quad cutout bug: a 3-frame [0, 0, -2] EV
+        // burst has 4x headroom while the -2 EV bracket is ghost-rejected over a wide bright sky
+        // gradient crossing 0 EV Green/Red clip. Clipped sky quads past RADIUS = 4 quads must stay
+        // neutral at local participating levels instead of spiking 4x to global brightest.
+        val neutral = doubleArrayOf(0.65, 1.0, 0.50)
+        val range = (white - black).toDouble()
+        fun skyFrame(name: String, gain: Double, ghostSky: Boolean, seed: Int): File {
+            val rng = java.util.Random(seed.toLong())
+            return writeBayerDng(temp.newFile("$name.dng"), neutral = neutral) { x, y, c ->
+                val sig = if (y < 144) {
+                    val l = 0.65 + 1.85 * (x.toDouble() / (width - 1))
+                    val mul = if (ghostSky) 0.10 else 1.0
+                    l * neutral[c] * range * gain * mul
+                } else {
+                    val fg = 0.18 + 0.10 * sin(x / 11.0) * cos(y / 9.0) + 0.08 * (x.toDouble() / width)
+                    fg * neutral[c] * range * gain
+                }
+                sig + rng.nextGaussian() * 4.0
+            }
+        }
+
+        val ref = skyFrame("sky-ref", 1.0, ghostSky = false, seed = 101)
+        val zero = skyFrame("sky-zero", 1.0, ghostSky = false, seed = 102)
+        val m2 = skyFrame("sky-m2", 0.25, ghostSky = true, seed = 103)
+        val report = Developer.createFallbackMergeSession(
+            reference = ref,
+            brackets = listOf(zero, m2),
+            exposures = mapOf(
+                ref.name to RawMerge.Exposure(1_000_000L, 100),
+                zero.name to RawMerge.Exposure(1_000_000L, 100),
+                m2.name to RawMerge.Exposure(250_000L, 100),
+            ),
+        ).finish()
+        assertNotNull(report)
+        assertTrue("Expected -2 EV headroom, got ${report!!.gainEv}", report.gainEv >= 1.9f)
+
+        val dng = RawMerge.Dng.read(ref)!!
+        val scale = (65535.0 - RawMerge.MERGED_BLACK) / (range * Math.pow(2.0, report.gainEv.toDouble()))
+        val sig = DoubleArray(dng.pixels.size) { ((dng.pixels[it].toInt() and 0xFFFF) - RawMerge.MERGED_BLACK) / scale }
+
+        for (y in 16 until 112 step 2) {
+            var prevGWb = Double.NaN
+            for (x in 16 until width - 16 step 2) {
+                val rWb = sig[y * width + x] / neutral[0]
+                val gWb = (sig[y * width + x + 1] + sig[(y + 1) * width + x]) * 0.5 / neutral[1]
+                val bWb = sig[(y + 1) * width + x + 1] / neutral[2]
+                val hi = maxOf(rWb, gWb, bWb)
+                val lo = minOf(rWb, gWb, bWb)
+                assertTrue("Chroma spike at ($x,$y): WB=[$rWb, $gWb, $bWb]", hi / maxOf(lo, 1.0) <= 1.15)
+                assertTrue("Ghosted sky jumped toward global brightest at ($x,$y): $gWb", gWb <= 2.25 * range)
+                if (!prevGWb.isNaN()) {
+                    assertTrue("Sharp highlight jump at ($x,$y): $prevGWb -> $gWb", kotlin.math.abs(gWb - prevGWb) <= 0.20 * range)
+                }
+                prevGWb = gWb
+            }
+        }
+    }
+
+    @Test
+    fun tightAlignedQuadRatioAcceptsHardwareExposureDeviationBeyondTenPercent() = runBlocking {
+        val neutral = doubleArrayOf(0.65, 1.0, 0.50)
+        val range = (white - black).toDouble()
+        fun sceneFrame(name: String, gain: Double, seed: Int): File {
+            val rng = java.util.Random(seed.toLong())
+            return writeBayerDng(temp.newFile("$name.dng"), neutral = neutral) { x, y, c ->
+                val sig = if (y < 120) {
+                    2.2 * neutral[c] * range * gain
+                } else {
+                    val fg = 0.22 + 0.12 * sin(x / 11.0) * cos(y / 9.0) + 0.08 * (x.toDouble() / width)
+                    fg * neutral[c] * range * gain
+                }
+                sig + rng.nextGaussian() * 3.0
+            }
+        }
+
+        val ref = sceneFrame("qratio-ref", 1.0, seed = 201)
+        val m2 = sceneFrame("qratio-m2", 0.22, seed = 202)
+        val report = Developer.createFallbackMergeSession(
+            reference = ref,
+            brackets = listOf(m2),
+            exposures = mapOf(
+                ref.name to RawMerge.Exposure(1_000_000L, 100),
+                m2.name to RawMerge.Exposure(250_000L, 100),
+            ),
+        ).finish()
+        assertNotNull(report)
+        assertTrue("Expected report to adopt measured ~0.22 ratio: ${report!!.text}", "ratios [1.00, 0.22]" in report.text)
+
+        val dng = RawMerge.Dng.read(ref)!!
+        val scale = (65535.0 - RawMerge.MERGED_BLACK) / (range * Math.pow(2.0, report.gainEv.toDouble()))
+        val sig = DoubleArray(dng.pixels.size) { ((dng.pixels[it].toInt() and 0xFFFF) - RawMerge.MERGED_BLACK) / scale }
+        val y = 60
+        val x = 192
+        val rWb = sig[y * width + x] / neutral[0]
+        val gWb = (sig[y * width + x + 1] + sig[(y + 1) * width + x]) * 0.5 / neutral[1]
+        val bWb = sig[(y + 1) * width + x + 1] / neutral[2]
+        assertTrue("Recovered sky G ($gWb) should match ~2.2x range (${2.2 * range})", kotlin.math.abs(gWb / (2.2 * range) - 1.0) < 0.08)
+        assertTrue("Recovered sky should remain neutral: WB=[$rWb, $gWb, $bWb]", kotlin.math.abs(rWb / gWb - 1.0) < 0.08 && kotlin.math.abs(bWb / gWb - 1.0) < 0.08)
+    }
+
+    @Test
+    fun selectRatioRejectsWideSpreadOrExtremeMeasuredDeviations() {
+        assertEquals(0.26f, RawMerge.selectRatio(0.25f, RawMerge.QuadRatio(0.26f, 0.50f), 0.25f), 1e-6f)
+        assertEquals(0.22f, RawMerge.selectRatio(0.25f, RawMerge.QuadRatio(0.22f, 0.08f), 0.25f), 1e-6f)
+        assertEquals(0.35f, RawMerge.selectRatio(0.25f, RawMerge.QuadRatio(0.35f, 0.12f), 0.25f), 1e-6f)
+        assertEquals(0.25f, RawMerge.selectRatio(0.25f, RawMerge.QuadRatio(0.35f, 0.60f), 0.25f), 1e-6f)
+        assertEquals(0.25f, RawMerge.selectRatio(0.25f, RawMerge.QuadRatio(0.60f, 0.05f), 0.25f), 1e-6f)
+    }
+
     private fun writeBayerDng(
         file: File,
         neutral: DoubleArray = doubleArrayOf(1.0, 1.0, 1.0),

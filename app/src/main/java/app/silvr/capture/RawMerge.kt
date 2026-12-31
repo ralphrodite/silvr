@@ -21,6 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 import kotlin.math.abs
+import kotlin.math.cbrt
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -113,6 +114,12 @@ object RawMerge {
      * stand ([alignTo]): measured quad by quad, brackets came within about 1% of what was asked.
      */
     private const val RATIO_TRUST = 0.1f
+    /** Interquartile spread (stops) below which an aligned [quadRatio] histogram is tight enough to trust wider hardware exposure deviations. */
+    private const val RATIO_TIGHT_IQR_STOPS = 0.25f
+    /** Maximum deviation from asked (stops) trusted when [quadRatio] has a tight aligned histogram. */
+    private const val RATIO_TRUST_TIGHT_STOPS = 1.05f
+    /** Re-run alignment when the trusted exposure ratio differs from the initial guess by more than this. */
+    private const val REALIGN_RATIO_DIFF = 0.08f
     /**
      * The quads a ratio is measured from ([quadRatio]): those both frames hold between these
      * fractions of their range, out of their noise and away from their clip.
@@ -316,30 +323,50 @@ object RawMerge {
      * it's within [RATIO_TRUST] of the asked ratio, as sensor gains aren't exactly what's asked;
      * further off, the asked ratio does.
      */
+    internal class QuadRatio(val ratio: Float, val iqrStops: Float)
+
+    internal fun selectRatio(asked: Float?, measured: QuadRatio?, rough: Float): Float = when {
+        asked == null -> measured?.ratio ?: rough
+        measured != null && abs(ln(measured.ratio / asked)) <= ln(1f + RATIO_TRUST) -> measured.ratio
+        measured != null && measured.iqrStops <= RATIO_TIGHT_IQR_STOPS && abs(log2(measured.ratio / asked)) <= RATIO_TRUST_TIGHT_STOPS -> measured.ratio
+        else -> asked
+    }
+
     private suspend fun alignTo(ref: Prepared, frame: Prepared, asked: Float?): Aligned {
         val t0 = System.nanoTime()
         val tagged = (frame.dng.exposureTime * frame.dng.iso / (ref.dng.exposureTime * ref.dng.iso)).toFloat()
         val rough = asked ?: measuredRatio(ref.small, frame.small, ref.dng, frame.dng) ?: tagged
-        val clip = min(recordable(ref.dng, 1f), recordable(frame.dng, rough))
-        val refPyramid = Plane.pyramid(ref.luma.scaled(1f, clip))
+        suspend fun alignWith(luma: Plane, r: Float): Pair<TileShifts, Triple<Long, Long, Long>> {
+            val s0 = System.nanoTime()
+            val clip = min(recordable(ref.dng, 1f), recordable(frame.dng, r))
+            val refPyramid = Plane.pyramid(ref.luma.scaled(1f, clip))
+            val pyramid = Plane.pyramid(luma.scaleInPlace(r, clip))
+            val s1 = System.nanoTime()
+            val global = align(refPyramid, pyramid)
+            val s2 = System.nanoTime()
+            val shifts = alignTiles(refPyramid, pyramid, global.first / 2, global.second / 2)
+            val s3 = System.nanoTime()
+            return shifts to Triple(s1 - s0, s2 - s1, s3 - s2)
+        }
         // In place: the frame's luma isn't needed at its own exposure any more.
-        val pyramid = Plane.pyramid(frame.luma.scaleInPlace(rough, clip))
-        val t1 = System.nanoTime()
-        val global = align(refPyramid, pyramid)
-        val t2 = System.nanoTime()
-        val shifts = alignTiles(refPyramid, pyramid, global.first / 2, global.second / 2)
+        var (shifts, timings) = alignWith(frame.luma, rough)
         val t3 = System.nanoTime()
-        val measured = quadRatio(ref.dng, frame.dng, shifts, rough)
-        val ratio = when {
-            asked == null -> measured ?: rough
-            measured != null && abs(ln(measured / asked)) <= ln(1f + RATIO_TRUST) -> measured
-            else -> asked
+        var measured = quadRatio(ref.dng, frame.dng, shifts, rough)
+        var ratio = selectRatio(asked, measured, rough)
+        if (abs(ln(ratio / rough)) > ln(1f + REALIGN_RATIO_DIFF)) {
+            val (refinedShifts, _) = alignWith(Plane.quarterLuma(frame.dng), ratio)
+            val refinedMeasured = quadRatio(ref.dng, frame.dng, refinedShifts, ratio)
+            shifts = refinedShifts
+            if (refinedMeasured != null) {
+                measured = refinedMeasured
+                ratio = selectRatio(asked, measured, ratio)
+            }
         }
         val t4 = System.nanoTime()
-        fun ms(a: Long, b: Long) = (b - a) / 1_000_000
+        fun ms(ns: Long) = ns / 1_000_000
         return Aligned(
-            frame.dng, ratio, asked, measured, shifts, frame.ms + ms(t0, t4),
-            "read ${frame.readMs}, noise+luma ${frame.measureMs}, pyramids ${ms(t0, t1)}, global ${ms(t1, t2)}, tiles ${ms(t2, t3)}, ratio ${ms(t3, t4)} ms",
+            frame.dng, ratio, asked, measured?.ratio, shifts, frame.ms + ms(t4 - t0),
+            "read ${frame.readMs}, noise+luma ${frame.measureMs}, pyramids ${ms(timings.first)}, global ${ms(timings.second)}, tiles ${ms(timings.third)}, ratio ${ms(t4 - t3)} ms",
         )
     }
 
@@ -353,7 +380,7 @@ object RawMerge {
      * its shadows a third too bright, in tile-shaped patches where the bracket dropped out (a
      * moving knee) and in steps along its clip line.
      */
-    private fun quadRatio(ref: Dng, frame: Dng, shifts: TileShifts, guess: Float): Float? {
+    private fun quadRatio(ref: Dng, frame: Dng, shifts: TileShifts, guess: Float): QuadRatio? {
         val w = ref.width
         val h = ref.height
         val rpx = ref.pixels
@@ -397,11 +424,22 @@ object RawMerge {
         }
         if (n < RATIO_MIN_QUADS) return null
         var seen = 0
+        var p25 = -1
+        var p50 = -1
+        var p75 = -1
         for (bin in counts.indices) {
             seen += counts[bin]
-            if (2 * seen >= n) return 2f.pow(centre + (bin - RATIO_BINS / 2 + 0.5f) / RATIO_BINS_PER_STOP)
+            if (p25 < 0 && 4 * seen >= n) p25 = bin
+            if (p50 < 0 && 2 * seen >= n) p50 = bin
+            if (p75 < 0 && 4 * seen >= 3 * n) {
+                p75 = bin
+                break
+            }
         }
-        return null
+        if (p25 < 0 || p50 < 0 || p75 < 0) return null
+        val ratio = 2f.pow(centre + (p50 - RATIO_BINS / 2 + 0.5f) / RATIO_BINS_PER_STOP)
+        val iqrStops = max(0, p75 - p25) / RATIO_BINS_PER_STOP
+        return QuadRatio(ratio, iqrStops)
     }
 
     /** The brightest quad sum [d] still records detail at, in reference units. */
@@ -528,6 +566,10 @@ object RawMerge {
             return (guideSumHere * (ratioSum / weightSum)).coerceIn(floorVal, max(floorVal, brightest * whiteShare[k]) * 8f)
         }
 
+        val maxWhiteShare = max(1f, max(max(whiteShare[0], whiteShare[1]), max(whiteShare[2], whiteShare[3])))
+        val maxNeutralLevel = (65535f - MERGED_BLACK) / (scale * maxWhiteShare)
+        val cLevel = FloatArray(3)
+
         fun emitRow(outQy: Int) {
             val y = 2 * outQy
             val rowOff = (outQy and ringMask) * qw
@@ -544,22 +586,74 @@ object RawMerge {
                     continue
                 }
                 if (mask == 0) {
+                    // All four sites clipped in every participating frame: keep neutral under the
+                    // shot's white balance at the participating frames' clip level, capped to the
+                    // container's neutral ceiling so no channel clamps early and shifts hue.
+                    var level = 0f
+                    for (k in 0 until 4) level = max(level, qEst[base + k] / whiteShare[k])
+                    level = min(level, maxNeutralLevel)
                     for (k in 0 until 4) {
                         out[(y + (k shr 1)) * w + x + (k and 1)] =
-                            (MERGED_BLACK + brightest * whiteShare[k] * scale).roundToInt().coerceIn(0, 65535).toShort()
+                            (MERGED_BLACK + level * whiteShare[k] * scale).roundToInt().coerceIn(0, 65535).toShort()
                     }
                     continue
                 }
-                var fallbackLevel = brightest
-                for (k in 0 until 4) {
-                    if ((mask and (1 shl k)) != 0) fallbackLevel = max(fallbackLevel, qEst[base + k] / whiteShare[k])
-                }
+                var fallbackReady = false
+                var unclippedColors = 0
+                var singleUnclipped = 0f
                 for (k in 0 until 4) {
                     val v = if ((mask and (1 shl k)) != 0) {
                         qEst[base + k]
                     } else {
                         val rSite = reconstructSite(outQy, qx, base, mask, k)
-                        if (!rSite.isNaN()) rSite else max(qEst[base + k], fallbackLevel * whiteShare[k])
+                        if (!rSite.isNaN()) {
+                            rSite
+                        } else {
+                            if (!fallbackReady) {
+                                fallbackReady = true
+                                unclippedColors = 0
+                                singleUnclipped = 0f
+                                for (c in 0 until 3) {
+                                    var s = 0f
+                                    var cnt = 0
+                                    var hasUnclipped = false
+                                    for (j in 0 until 4) {
+                                        if (cfa[j].toInt().coerceIn(0, 2) == c) {
+                                            val value = max(0f, qEst[base + j] / whiteShare[j])
+                                            if ((mask and (1 shl j)) != 0) {
+                                                if (!hasUnclipped) {
+                                                    s = 0f
+                                                    cnt = 0
+                                                    hasUnclipped = true
+                                                }
+                                                s += value
+                                                cnt++
+                                            } else if (!hasUnclipped) {
+                                                s += value
+                                                cnt++
+                                            }
+                                        }
+                                    }
+                                    if (cnt > 0) {
+                                        cLevel[c] = s / cnt
+                                        if (hasUnclipped) {
+                                            unclippedColors++
+                                            singleUnclipped = cLevel[c]
+                                        }
+                                    } else {
+                                        cLevel[c] = 0f
+                                    }
+                                }
+                            }
+                            val targetC = cfa[k].toInt().coerceIn(0, 2)
+                            val m = 0.5f * (
+                                cbrt(cLevel[(targetC + 1) % 3].toDouble()).toFloat() +
+                                    cbrt(cLevel[(targetC + 2) % 3].toDouble()).toFloat()
+                                )
+                            var est = m * m * m
+                            if (unclippedColors == 1) est = max(est, singleUnclipped)
+                            max(qEst[base + k], est * whiteShare[k])
+                        }
                     }
                     out[(y + (k shr 1)) * w + x + (k and 1)] = (MERGED_BLACK + v * scale).roundToInt().coerceIn(0, 65535).toShort()
                 }
@@ -584,7 +678,7 @@ object RawMerge {
                     v0[k] = v
                     ok0[k] = v < sat[0][k]
                     if (!ok0[k]) refQuad = false
-                    clipFloor[k] = if (!ok0[k]) sat[0][k] else 0f
+                    clipFloor[k] = if (!ok0[k]) v else 0f
                 }
                 // The reference gives all four sites or none in the primary pass: with one site clipped
                 // (often green first), full-quad other frames recover all four sites; only if no full
@@ -618,7 +712,7 @@ object RawMerge {
                     val wf = base * edge * ghost[neighbourhoodScore(scores[f], qw, qy1Limit, qx, qy)]
                     if (wf <= 0f) continue
                     frameW[f] = wf
-                    for (k in 0 until 4) if (vf[k] >= sat[f][k]) clipFloor[k] = max(clipFloor[k], sat[f][k] * inv)
+                    for (k in 0 until 4) if (vf[k] >= sat[f][k]) clipFloor[k] = max(clipFloor[k], vf[k] * inv)
                     if (!usable) continue
                     for (k in 0 until 4) {
                         sum[k] += vf[k] * inv * wf

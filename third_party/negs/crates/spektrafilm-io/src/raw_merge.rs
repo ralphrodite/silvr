@@ -36,6 +36,13 @@ const TILE_MARGIN: f32 = 0.04;
 const MIN_SQUARE_Q25: f64 = 0.05831;
 const CLIP: f32 = 0.92;
 const RATIO_TRUST: f32 = 0.1;
+/// Interquartile spread (stops) below which an aligned `quad_ratio` histogram is tight enough to
+/// trust wider hardware exposure deviations (e.g. bright-daylight shutter quantization or clamping).
+const RATIO_TIGHT_IQR_STOPS: f32 = 0.25;
+/// Maximum deviation from `asked` (stops) trusted when `quad_ratio` has a tight aligned histogram.
+const RATIO_TRUST_TIGHT_STOPS: f32 = 1.05;
+/// Re-run alignment when the trusted exposure ratio differs from the initial guess by more than this.
+const REALIGN_RATIO_DIFF: f32 = 0.08;
 const RATIO_LO: f32 = 0.01;
 const RATIO_HI: f32 = 0.5;
 const RATIO_BINS_PER_STOP: f32 = 256.0;
@@ -821,7 +828,29 @@ fn measured_ratio(ref_small: &Plane, frame_small: &Plane, ref_dng: &MergeDng, fr
     Some((sum_frame / sum_ref) as f32)
 }
 
-fn quad_ratio(ref_dng: &MergeDng, frame_dng: &MergeDng, shifts: &TileShifts, guess: f32) -> Option<f32> {
+#[derive(Clone, Copy, Debug)]
+struct QuadRatio {
+    ratio: f32,
+    iqr_stops: f32,
+}
+
+fn select_ratio(asked: Option<f32>, measured: Option<QuadRatio>, rough: f32) -> f32 {
+    match asked {
+        None => measured.map_or(rough, |m| m.ratio),
+        Some(a) => match measured {
+            Some(m) if (m.ratio / a).ln().abs() <= (1.0 + RATIO_TRUST).ln() => m.ratio,
+            Some(m)
+                if m.iqr_stops <= RATIO_TIGHT_IQR_STOPS
+                    && (m.ratio / a).log2().abs() <= RATIO_TRUST_TIGHT_STOPS =>
+            {
+                m.ratio
+            }
+            _ => a,
+        },
+    }
+}
+
+fn quad_ratio(ref_dng: &MergeDng, frame_dng: &MergeDng, shifts: &TileShifts, guess: f32) -> Option<QuadRatio> {
     let w = ref_dng.width;
     let h = ref_dng.height;
     let rpx = &ref_dng.pixels;
@@ -895,15 +924,28 @@ fn quad_ratio(ref_dng: &MergeDng, frame_dng: &MergeDng, shifts: &TileShifts, gue
         return None;
     }
     let mut seen = 0usize;
+    let mut p25 = None;
+    let mut p50 = None;
+    let mut p75 = None;
     for (bin, &c) in counts.iter().enumerate() {
         seen += c as usize;
-        if 2 * seen >= total {
-            return Some(2.0f32.powf(
-                centre + (bin as f32 - RATIO_BINS as f32 * 0.5 + 0.5) / RATIO_BINS_PER_STOP,
-            ));
+        if p25.is_none() && 4 * seen >= total {
+            p25 = Some(bin);
+        }
+        if p50.is_none() && 2 * seen >= total {
+            p50 = Some(bin);
+        }
+        if p75.is_none() && 4 * seen >= 3 * total {
+            p75 = Some(bin);
+            break;
         }
     }
-    None
+    let (p25, p50, p75) = (p25?, p50?, p75?);
+    let ratio = 2.0f32.powf(
+        centre + (p50 as f32 - RATIO_BINS as f32 * 0.5 + 0.5) / RATIO_BINS_PER_STOP,
+    );
+    let iqr_stops = (p75.saturating_sub(p25)) as f32 / RATIO_BINS_PER_STOP;
+    Some(QuadRatio { ratio, iqr_stops })
 }
 
 #[inline]
@@ -1220,6 +1262,8 @@ fn merge_quads_band(
     };
 
     let black_offset = f32::from(MERGED_BLACK);
+    let max_white_share = white_share.iter().copied().fold(1.0f32, f32::max);
+    let max_neutral_level = (65535.0 - black_offset) / (scale * max_white_share);
     let emit_row = |out_qy: usize,
                     q_est: &[f32],
                     q_mask: &[u8],
@@ -1241,19 +1285,22 @@ fn merge_quads_band(
                 continue;
             }
             if mask == 0 {
+                // All four sites clipped in every participating frame: keep neutral under the
+                // shot's white balance at the participating frames' clip level, capped to the
+                // container's neutral ceiling so no channel clamps early and shifts hue.
+                let mut level = 0.0f32;
+                for k in 0..4 {
+                    level = level.max(q_est[base + k] / white_share[k]);
+                }
+                level = level.min(max_neutral_level);
                 for k in 0..4 {
                     let y = local_y + (k >> 1);
                     out_band[y * w + x + (k & 1)] =
-                        (black_offset + brightest * white_share[k] * scale).round().clamp(0.0, 65535.0) as u16;
+                        (black_offset + level * white_share[k] * scale).round().clamp(0.0, 65535.0) as u16;
                 }
                 continue;
             }
-            let mut fallback_level = brightest;
-            for k in 0..4 {
-                if (mask & (1 << k)) != 0 {
-                    fallback_level = fallback_level.max(q_est[base + k] / white_share[k]);
-                }
-            }
+            let mut fallback_colors: Option<([f32; 3], u8, f32)> = None;
             for k in 0..4 {
                 let v = if (mask & (1 << k)) != 0 {
                     q_est[base + k]
@@ -1262,7 +1309,56 @@ fn merge_quads_band(
                     if !r_site.is_nan() {
                         r_site
                     } else {
-                        q_est[base + k].max(fallback_level * white_share[k])
+                        // Local fallback when no compatible unclipped neighbor exists within RADIUS:
+                        // estimate the clipped color from the other two RGB colors in WB space
+                        // (using participating clip floors where clipped), floored at the remaining
+                        // unclipped color when two colors clipped and never jumping to burst-global
+                        // `brightest` when a darker bracket did not participate here.
+                        let (c_level, unclipped_colors, single_unclipped) =
+                            *fallback_colors.get_or_insert_with(|| {
+                                let mut c_level = [0.0f32; 3];
+                                let mut unclipped_colors = 0u8;
+                                let mut single_unclipped = 0.0f32;
+                                for c in 0..3 {
+                                    let mut sum = 0.0f32;
+                                    let mut cnt = 0u8;
+                                    let mut has_unclipped = false;
+                                    for j in 0..4 {
+                                        if (cfa[j] as usize).min(2) == c {
+                                            let val = (q_est[base + j] / white_share[j]).max(0.0);
+                                            if (mask & (1 << j)) != 0 {
+                                                if !has_unclipped {
+                                                    sum = 0.0;
+                                                    cnt = 0;
+                                                    has_unclipped = true;
+                                                }
+                                                sum += val;
+                                                cnt += 1;
+                                            } else if !has_unclipped {
+                                                sum += val;
+                                                cnt += 1;
+                                            }
+                                        }
+                                    }
+                                    if cnt > 0 {
+                                        c_level[c] = sum / f32::from(cnt);
+                                        if has_unclipped {
+                                            unclipped_colors += 1;
+                                            single_unclipped = c_level[c];
+                                        }
+                                    }
+                                }
+                                (c_level, unclipped_colors, single_unclipped)
+                            });
+                        let target_c = (cfa[k] as usize).min(2);
+                        let m = 0.5
+                            * (c_level[(target_c + 1) % 3].cbrt()
+                                + c_level[(target_c + 2) % 3].cbrt());
+                        let mut est = m * m * m;
+                        if unclipped_colors == 1 {
+                            est = est.max(single_unclipped);
+                        }
+                        q_est[base + k].max(est * white_share[k])
                     }
                 };
                 let y = local_y + (k >> 1);
@@ -1302,7 +1398,7 @@ fn merge_quads_band(
                 if !ok0[k] {
                     ref_quad = false;
                 }
-                clip_floor[k] = if !ok0[k] { sat0[k] } else { 0.0 };
+                clip_floor[k] = if !ok0[k] { v } else { 0.0 };
             }
             let mut sum = [0.0f32; 4];
             let mut wsum = [0.0f32; 4];
@@ -1356,7 +1452,7 @@ fn merge_quads_band(
                 frame_w[f] = wf;
                 for k in 0..4 {
                     if vf[k] >= satf[k] {
-                        clip_floor[k] = clip_floor[k].max(satf[k] * inv);
+                        clip_floor[k] = clip_floor[k].max(vf[k] * inv);
                     }
                 }
                 if !usable {
@@ -1473,7 +1569,7 @@ pub struct AlignedFrame {
     pub ms: f64,
 }
 
-/// Aligns a single frame buffer (already read & noise-measured) against `reference`.
+/// Aligns a single frame file against `reference`.
 pub fn align_frame_file(reference: &PreparedRef, path: &Path, asked: Option<f32>) -> Result<AlignedFrame> {
     let t0 = Instant::now();
     let mut dng = MergeDng::from_file(path, false)?;
@@ -1487,45 +1583,9 @@ pub fn align_frame_file(reference: &PreparedRef, path: &Path, asked: Option<f32>
     dng.measure_noise();
     let luma = Plane::quarter_luma(&dng);
     let small = rough_small(&luma);
-    let ref_small_base = &reference.pyramid[2.min(reference.pyramid.len() - 1)];
-
-    let asked = asked.filter(|&a| a > 0.0 && a.is_finite());
-    let tagged = ((dng.exposure_time * dng.iso)
-        / (reference.dng.exposure_time * reference.dng.iso)) as f32;
-    let rough = asked
-        .or_else(|| measured_ratio(ref_small_base, &small, &reference.dng, &dng))
-        .unwrap_or(tagged);
-    let clip = recordable(&reference.dng, 1.0).min(recordable(&dng, rough));
-
-    let ref_pyr: Vec<Plane>;
-    let ref_pyr_slice: &[Plane] = if (clip - reference.clip).abs() < 1e-3 {
-        &reference.pyramid
-    } else {
-        ref_pyr = Plane::pyramid(reference.luma.scaled(1.0, clip));
-        &ref_pyr
-    };
-
-    let mut frame_luma = luma;
-    frame_luma.scale_in_place(rough, clip);
-    let frame_pyr = Plane::pyramid(frame_luma);
-    let global = align(ref_pyr_slice, &frame_pyr);
-    let shifts = align_tiles(ref_pyr_slice, &frame_pyr, global.0 / 2, global.1 / 2);
-    let measured = quad_ratio(&reference.dng, &dng, &shifts, rough);
-    let ratio = match asked {
-        None => measured.unwrap_or(rough),
-        Some(a) => match measured {
-            Some(m) if (m / a).ln().abs() <= (1.0 + RATIO_TRUST).ln() => m,
-            _ => a,
-        },
-    };
-    Ok(AlignedFrame {
-        dng,
-        ratio,
-        asked,
-        measured,
-        shifts,
-        ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    let mut aligned = align_prepared_frame(reference, dng, luma, small, asked)?;
+    aligned.ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(aligned)
 }
 
 /// Runs the final multi-core quad merge after `reference` and `aligned` frames are ready.
@@ -1915,32 +1975,37 @@ fn align_prepared_frame(
     let rough = asked
         .or_else(|| measured_ratio(ref_small_base, &small, &reference.dng, &dng))
         .unwrap_or(tagged);
-    let clip = recordable(&reference.dng, 1.0).min(recordable(&dng, rough));
-    let ref_pyr: Vec<Plane>;
-    let ref_pyr_slice: &[Plane] = if (clip - reference.clip).abs() < 1e-3 {
-        &reference.pyramid
-    } else {
-        ref_pyr = Plane::pyramid(reference.luma.scaled(1.0, clip));
-        &ref_pyr
+    let align_with = |mut frame_luma: Plane, r: f32| -> TileShifts {
+        let clip = recordable(&reference.dng, 1.0).min(recordable(&dng, r));
+        let ref_pyr: Vec<Plane>;
+        let ref_pyr_slice: &[Plane] = if (clip - reference.clip).abs() < 1e-3 {
+            &reference.pyramid
+        } else {
+            ref_pyr = Plane::pyramid(reference.luma.scaled(1.0, clip));
+            &ref_pyr
+        };
+        frame_luma.scale_in_place(r, clip);
+        let frame_pyr = Plane::pyramid(frame_luma);
+        let global = align(ref_pyr_slice, &frame_pyr);
+        align_tiles(ref_pyr_slice, &frame_pyr, global.0 / 2, global.1 / 2)
     };
-    let mut frame_luma = luma;
-    frame_luma.scale_in_place(rough, clip);
-    let frame_pyr = Plane::pyramid(frame_luma);
-    let global = align(ref_pyr_slice, &frame_pyr);
-    let shifts = align_tiles(ref_pyr_slice, &frame_pyr, global.0 / 2, global.1 / 2);
-    let measured = quad_ratio(&reference.dng, &dng, &shifts, rough);
-    let ratio = match asked {
-        None => measured.unwrap_or(rough),
-        Some(a) => match measured {
-            Some(m) if (m / a).ln().abs() <= (1.0 + RATIO_TRUST).ln() => m,
-            _ => a,
-        },
-    };
+    let mut shifts = align_with(luma, rough);
+    let mut measured = quad_ratio(&reference.dng, &dng, &shifts, rough);
+    let mut ratio = select_ratio(asked, measured, rough);
+    if (ratio / rough).ln().abs() > (1.0 + REALIGN_RATIO_DIFF).ln() {
+        let refined_shifts = align_with(Plane::quarter_luma(&dng), ratio);
+        let refined_measured = quad_ratio(&reference.dng, &dng, &refined_shifts, ratio);
+        shifts = refined_shifts;
+        if refined_measured.is_some() {
+            measured = refined_measured;
+            ratio = select_ratio(asked, measured, ratio);
+        }
+    }
     Ok(AlignedFrame {
         dng,
         ratio,
         asked,
-        measured,
+        measured: measured.map(|m| m.ratio),
         shifts,
         ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
@@ -2921,5 +2986,174 @@ mod tests {
         assert!(e.abs() < 10.0, "corner off by {e:+.0} DN");
         // Without a single frame to add, there's no long exposure.
         assert!(StreamingLongExposure::start(&reference).finish().is_err());
+    }
+
+    #[test]
+    fn ghosted_dark_bracket_in_bright_sky_does_not_spike_clipped_channels_or_punch_holes() {
+        // Reproduces the bright-sky yellow-band + 9x9-quad cutout bug: a 3-frame [0, 0, -2] EV
+        // burst has headroom = 4x (brightest = 4 * range), while the -2 EV frame is ghost-rejected
+        // over a wide bright sky gradient crossing 0 EV Green (and Red) clip. Clipped quads more
+        // than RADIUS = 4 quads from unclipped sky must stay neutral and continuous at local
+        // participating levels instead of spiking 4x to global `brightest`.
+        let dir = Scratch::new("ghosted-sky-fallback");
+        let p_ref = dir.path("ref.dng");
+        let p_zero = dir.path("zero.dng");
+        let p_m2 = dir.path("m2.dng");
+        let neutral = [0.65, 1.0, 0.50];
+        let range = f64::from(WHITE - BLACK);
+
+        let write_sky = |path: &Path, gain: f64, ghost_sky: bool, seed: u64| {
+            let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut next_f = || -> f64 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 11) as f64) / ((1u64 << 53) as f64)
+            };
+            let mut px = Vec::with_capacity(W * H);
+            for y in 0..H {
+                for x in 0..W {
+                    // RGGB: (0,0)=R, (1,0)=G, (0,1)=G, (1,1)=B
+                    let ch = match (y & 1, x & 1) {
+                        (0, 0) => 0,
+                        (1, 1) => 2,
+                        _ => 1,
+                    };
+                    let sig = if y < 144 {
+                        let l = 0.65 + 1.85 * (x as f64 / (W - 1) as f64);
+                        let mul = if ghost_sky { 0.10 } else { 1.0 };
+                        l * neutral[ch] * range * gain * mul
+                    } else {
+                        let fg = 0.18
+                            + 0.10 * (x as f64 / 11.0).sin() * (y as f64 / 9.0).cos()
+                            + 0.08 * (x as f64 / W as f64);
+                        fg * neutral[ch] * range * gain
+                    };
+                    let u1 = next_f().clamp(1e-12, 1.0 - 1e-12);
+                    let u2 = next_f();
+                    let n = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos() * 4.0;
+                    px.push((f64::from(BLACK) + sig + n).round().clamp(0.0, f64::from(WHITE)) as u16);
+                }
+            }
+            write_dng_with(path, W, H, RGGB, &px, Some(neutral));
+        };
+
+        write_sky(&p_ref, 1.0, false, 101);
+        write_sky(&p_zero, 1.0, false, 102);
+        write_sky(&p_m2, 0.25, true, 103);
+
+        let out = merge_files(&p_ref, &[(&p_zero, Some(1.0)), (&p_m2, Some(0.25))]).unwrap();
+        assert!(out.gain_ev >= 1.9, "expected -2 EV headroom, got {}", out.gain_ev);
+        let sig = merged_signal(&out.merged_dng_bytes, out.gain_ev);
+
+        // Sweep across the entire sky interior (well past RADIUS = 4 quads from unclipped sky and
+        // from the foreground horizon): verify every quad stays neutral (no 4x G/R spike) and
+        // bounded by local participating 0 EV levels (no 4x brightest white shelf).
+        for y in (16..112).step_by(2) {
+            let mut prev_g_wb: Option<f64> = None;
+            for x in (16..W - 16).step_by(2) {
+                let r_wb = sig[y * W + x] / neutral[0];
+                let g_wb = (sig[y * W + x + 1] + sig[(y + 1) * W + x]) * 0.5 / neutral[1];
+                let b_wb = sig[(y + 1) * W + x + 1] / neutral[2];
+                let hi = r_wb.max(g_wb).max(b_wb);
+                let lo = r_wb.min(g_wb).min(b_wb);
+                assert!(
+                    hi / lo.max(1.0) <= 1.15,
+                    "chroma spike at ({x},{y}): WB=[{r_wb:.1}, {g_wb:.1}, {b_wb:.1}]"
+                );
+                assert!(
+                    g_wb <= 2.25 * range,
+                    "ghosted sky jumped toward global brightest at ({x},{y}): g_wb={g_wb:.1} vs range={range:.1}"
+                );
+                if let Some(prev) = prev_g_wb {
+                    assert!(
+                        (g_wb - prev).abs() <= 0.20 * range,
+                        "sharp highlight discontinuity at ({x},{y}): {prev:.1} -> {g_wb:.1}"
+                    );
+                }
+                prev_g_wb = Some(g_wb);
+            }
+        }
+    }
+
+    #[test]
+    fn tight_aligned_quad_ratio_accepts_hardware_exposure_deviation_beyond_10_percent() {
+        // Real phones can quantize short daylight -2 EV shutter speeds >10% away from asked 0.25.
+        // A tight aligned quad_ratio histogram must trust the measured 0.22 ratio and re-align so
+        // the -2 EV bracket is not ghost-rejected across the bright sky.
+        let dir = Scratch::new("tight-ratio-trust");
+        let p_ref = dir.path("ref.dng");
+        let p_m2 = dir.path("m2.dng");
+        let neutral = [0.65, 1.0, 0.50];
+        let range = f64::from(WHITE - BLACK);
+
+        let write_frame = |path: &Path, gain: f64, seed: u64| {
+            let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut next_f = || -> f64 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 11) as f64) / ((1u64 << 53) as f64)
+            };
+            let mut px = Vec::with_capacity(W * H);
+            for y in 0..H {
+                for x in 0..W {
+                    let ch = match (y & 1, x & 1) {
+                        (0, 0) => 0,
+                        (1, 1) => 2,
+                        _ => 1,
+                    };
+                    let sig = if y < 120 {
+                        // Bright neutral sky at 2.2x range (clips 0 EV G/R/B, clean in -2 EV).
+                        2.2 * neutral[ch] * range * gain
+                    } else {
+                        let fg = 0.22
+                            + 0.12 * (x as f64 / 11.0).sin() * (y as f64 / 9.0).cos()
+                            + 0.08 * (x as f64 / W as f64);
+                        fg * neutral[ch] * range * gain
+                    };
+                    let u1 = next_f().clamp(1e-12, 1.0 - 1e-12);
+                    let u2 = next_f();
+                    let n = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos() * 3.0;
+                    px.push((f64::from(BLACK) + sig + n).round().clamp(0.0, f64::from(WHITE)) as u16);
+                }
+            }
+            write_dng_with(path, W, H, RGGB, &px, Some(neutral));
+        };
+
+        write_frame(&p_ref, 1.0, 201);
+        write_frame(&p_m2, 0.22, 202);
+
+        let prep = PreparedRef::prepare(&p_ref).unwrap();
+        let aligned = align_frame_file(&prep, &p_m2, Some(0.25)).unwrap();
+        assert!(
+            (aligned.ratio - 0.22).abs() < 0.015,
+            "expected tight measured ratio ~0.22 instead of asked 0.25, got {}",
+            aligned.ratio
+        );
+        assert_eq!((aligned.shifts.global_x, aligned.shifts.global_y), (0, 0));
+
+        let out = merge_files(&p_ref, &[(&p_m2, Some(0.25))]).unwrap();
+        let sig = merged_signal(&out.merged_dng_bytes, out.gain_ev);
+        let y = 60;
+        let x = 192;
+        let r_wb = sig[y * W + x] / neutral[0];
+        let g_wb = (sig[y * W + x + 1] + sig[(y + 1) * W + x]) * 0.5 / neutral[1];
+        let b_wb = sig[(y + 1) * W + x + 1] / neutral[2];
+        assert!(
+            (g_wb / (2.2 * range) - 1.0).abs() < 0.08,
+            "recovered sky G {g_wb:.1} should match 2.2x range ({:.1})",
+            2.2 * range
+        );
+        assert!((r_wb / g_wb - 1.0).abs() < 0.08 && (b_wb / g_wb - 1.0).abs() < 0.08);
+    }
+
+    #[test]
+    fn select_ratio_rejects_wide_spread_or_extreme_measured_deviations() {
+        // Within RATIO_TRUST (10%): trusted even with wider spread.
+        assert!((select_ratio(Some(0.25), Some(QuadRatio { ratio: 0.26, iqr_stops: 0.50 }), 0.25) - 0.26).abs() < 1e-6);
+        // Beyond 10% with tight spread: trusted (shutter quantization / clamping).
+        assert!((select_ratio(Some(0.25), Some(QuadRatio { ratio: 0.22, iqr_stops: 0.08 }), 0.25) - 0.22).abs() < 1e-6);
+        assert!((select_ratio(Some(0.25), Some(QuadRatio { ratio: 0.35, iqr_stops: 0.12 }), 0.25) - 0.35).abs() < 1e-6);
+        // Beyond 10% with wide spread (misaligned scene): falls back to asked.
+        assert!((select_ratio(Some(0.25), Some(QuadRatio { ratio: 0.35, iqr_stops: 0.60 }), 0.25) - 0.25).abs() < 1e-6);
+        // Beyond RATIO_TRUST_TIGHT_STOPS (>1.05 stops): falls back to asked even if tight.
+        assert!((select_ratio(Some(0.25), Some(QuadRatio { ratio: 0.60, iqr_stops: 0.05 }), 0.25) - 0.25).abs() < 1e-6);
     }
 }
