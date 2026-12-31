@@ -27,8 +27,12 @@ Silvr's engine modifications, made here directly:
   `spektrafilm-native/src/main.rs`, which pre-decode the merged frame for the next render
   (`PredecodedSource`) and drop the session's caches for it (`invalidate_path`). Strip unpack
   and `build_merged_dng_bytes` use bulk little-endian copies without cloning the dead reference
-  pixel strip, and `compute_ghost_scores` scores all non-reference frames in one pass per
-  reference quad row.
+  pixel strip, `compute_ghost_scores` scores all non-reference frames in one pass per reference
+  quad row, partial/full-clip highlight fallback uses each quad's participating clip floors and
+  local other-channel cube-root estimates rather than burst-global `brightest` (preventing 4×
+  channel spikes and `9×9`-quad cutouts when a dark bracket is ghost-rejected), and
+  `align_prepared_frame` / `quad_ratio` trust tightly peaked aligned exposure-ratio histograms
+  beyond `RATIO_TRUST` (re-aligning once when actual exposure deviates from what was asked).
 - **Handheld long exposure** (`docs/plan-handheld-long-exposure.md` in Silvr):
   `StreamingLongExposure` and `merge_files_long` in `raw_merge.rs`, a second merge mode for a
   burst of short frames that adds up to one slow speed. Each frame is lined up by one global
